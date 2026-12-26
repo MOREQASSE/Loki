@@ -1,0 +1,3 @@
+﻿[target.x86_64-pc-windows-gnu]
+# Any MinGW-w64 toolchain on PATH works; build-gnu.bat prepends C:\WinLibs\mingw64\bin.
+linker = "x86_64-w64-mingw32-gcc"

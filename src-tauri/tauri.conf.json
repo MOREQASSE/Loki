@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Loki",
+  "version": "0.1.0",
+  "identifier": "com.loki.copilot",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Loki — Interview Copilot",
+        "width": 1180,
+        "height": 800,
+        "minWidth": 920,
+        "minHeight": 620,
+        "resizable": true,
+        "decorations": false,
+        "backgroundColor": "#070a09"
+      },
+      {
+        "label": "overlay",
+        "title": "Loki Overlay",
+        "url": "overlay.html",
+        "width": 540,
+        "height": 330,
+        "minWidth": 200,
+        "minHeight": 44,
+        "resizable": true,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": ["binaries/whisper-cli", "binaries/whisper-server", "binaries/loki-vad"],
+    "resources": ["resources/ggml-silero-v6.2.0.bin"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}
