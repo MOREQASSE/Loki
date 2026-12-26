@@ -3,6 +3,7 @@ name = "loki"
 version = "0.1.0"
 description = "Loki — profile-aware interview copilot (Rust + Tauri)"
 authors = ["Loki"]
+license = "GPL-3.0-only"
 edition = "2021"
 
 [lib]

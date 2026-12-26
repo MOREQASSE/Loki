@@ -13,6 +13,7 @@
   [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)](#quick-start)
   [![Speech](https://img.shields.io/badge/STT-Local%20Whisper%20%2B%20Groq-10B981?style=flat-square)](#speech-to-text)
   [![Languages](https://img.shields.io/badge/Languages-English%20%7C%20French-D4AF37?style=flat-square)](#speech-to-text)
+  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=flat-square&logo=gnu&logoColor=white)](LICENSE)
 
   <p>
     <a href="#why-loki">Why Loki</a> ·
@@ -21,9 +22,14 @@
     <a href="#speech-to-text">Speech-to-text</a> ·
     <a href="#shortcuts">Shortcuts</a> ·
     <a href="#architecture">Architecture</a> ·
-    <a href="#development">Development</a>
+    <a href="#development">Development</a> ·
+    <a href="#license">License</a>
   </p>
 </div>
+
+<p align="center">
+  <img src="docs/og.png" alt="Loki — Interview Copilot: every question, answered in your own voice. A floating overlay streams a grounded answer from the user's resume." width="100%" />
+</p>
 
 ---
 
@@ -38,23 +44,6 @@ Most interview copilots are thin wrappers around a cloud transcription API and a
 - **Bilingual by design** — live switching between English and French with a customizable global shortcut, without restarting capture, VAD, or pause state.
 - **Local data, masked keys** — API keys stay in the local app-data folder and are only returned to the UI as a masked hint. History, profile, modes, and shortcuts are stored locally too.
 - **No account, no telemetry** — add a provider key only if you want cloud answers; local STT + local draft mode works without one.
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/screenshots/dashboard.png" alt="Loki dashboard with profile completeness, transcription, and overlay cards" />
-      <br />
-      <sub><strong>Dashboard</strong> — profile readiness, active STT engine, and overlay controls.</sub>
-    </td>
-    <td width="50%">
-      <img src="docs/screenshots/stt-settings.png" alt="Loki speech-to-text settings showing local Whisper models and language controls" />
-      <br />
-      <sub><strong>Speech-to-text settings</strong> — per-language models, warm status, and minimal action controls.</sub>
-    </td>
-  </tr>
-</table>
 
 ## Feature tour
 
@@ -330,6 +319,31 @@ The harness reports WER, keyword accuracy, hallucination rate, latency percentil
 Loki is built for legitimate interview preparation, practice, and meetings where AI assistance is permitted. Transcribing or recording another person may require their consent, and many interview platforms and employers have their own rules. You are responsible for using Loki in accordance with applicable law and the policies of the platform, employer, and interview you are in.
 
 Loki is an independent project and is not affiliated with any interview platform, Whisper, Silero, Groq, OpenRouter, or Google.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/dashboard.png" alt="Loki dashboard with profile completeness, transcription, and overlay cards" />
+      <br />
+      <sub><strong>Dashboard</strong> — profile readiness, active STT engine, and overlay controls.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/stt-settings.png" alt="Loki speech-to-text settings showing local Whisper models and language controls" />
+      <br />
+      <sub><strong>Speech-to-text settings</strong> — per-language models, warm status, and minimal action controls.</sub>
+    </td>
+  </tr>
+</table>
+
+## License
+
+Loki is free and open-source software licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
+
+Copyright © 2026 Mohammed Reqasse.
+
+You may use, study, share, and modify Loki under the terms of the GPLv3. If you distribute Loki or a modified version, you must make the corresponding source code available under the same license and keep the copyright and license notices intact.
 
 ---
 
