@@ -128,7 +128,7 @@ export const DEFAULT_MODES: Mode[] = [
     id: "interview",
     label: "Interview",
     icon: "briefcase",
-    prompt: "interview answer in first person; use STAR structure for behavioral questions.",
+    prompt: "interview answer; use first person and the STAR method only for personal or behavioral questions about the candidate's own experience; answer technical or theoretical questions directly in a neutral voice.",
     visible: true,
   },
   {

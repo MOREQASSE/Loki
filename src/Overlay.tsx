@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { api, formatTime } from "./lib/api";
 import LokiMark from "./components/LokiMark";
+import Markdown from "./components/Markdown";
 import ModelTag, { type ModelTagIconName } from "./components/ModelTag";
 import Waveform from "./components/Waveform";
 import { ModeIcon } from "./components/ModeIcon";
@@ -41,9 +42,9 @@ function truncateTranscript(text: string, max = 104): string {
 }
 
 const FOLLOW_UPS: Array<{ label: string; instruction: string }> = [
-  { label: "Go deeper", instruction: "expand it with more specific detail from the profile" },
+  { label: "Go deeper", instruction: "expand it with more specific detail" },
   { label: "Shorter", instruction: "cut it to about half the length, keeping the key point" },
-  { label: "Give an example", instruction: "add one concrete example from the profile" },
+  { label: "Give an example", instruction: "add one concrete example or illustration" },
 ];
 
 const DEFAULT_LOCAL_STT = DEFAULT_LOCAL_MODELS.en;
@@ -70,6 +71,8 @@ export default function Overlay() {
   const sideCloseTimer = useRef<number | undefined>(undefined);
   const sideWrapRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const tpBodyRef = useRef<HTMLDivElement | null>(null);
+  const [tpScrollable, setTpScrollable] = useState(false);
   const [ovSize, setOvSize] = useState("m");
   const [entry, setEntry] = useState<QaEntry | null>(null);
   const [pending, setPending] = useState("");
@@ -633,7 +636,7 @@ export default function Overlay() {
     setRefining(true);
     try {
       await api.generateAnswer(
-        `${entry.question}\n\nPrevious answer draft: ${entry.answer}\n\nRewrite that draft: ${instruction}. Keep it first person and use only profile facts.`,
+        `${entry.question}\n\nPrevious answer draft: ${entry.answer}\n\nRewrite that draft: ${instruction}. Follow the same rules: answer theoretical questions directly without inventing personal experience, and refer to the candidate's own experience only when it is explicitly stated in the profile or resume.`,
       );
     } catch {
       setRefining(false);
@@ -717,7 +720,28 @@ export default function Overlay() {
   const pauseShortcut = shortcuts.toggle_pause || DEFAULT_SHORTCUTS.toggle_pause;
   const listenShortcut = shortcuts.toggle_listening || DEFAULT_SHORTCUTS.toggle_listening;
   const panelOpen = peekOpen || panelPinned;
+  // Newest transcript entries first: the backend stores lines chronologically
+  // (oldest -> newest), so the panel renders a reversed view.
+  const orderedTranscript = [...transcript].reverse();
   const detailEntry = viewEntryId ? transcript.find((t) => t.id === viewEntryId) ?? null : null;
+
+  // The transcript scrollbar is wider than the global scrollbar for an easier
+  // drag/scroll strip, so drop the body's right padding only while it is
+  // actually scrolling. Short lists keep their normal padding.
+  useLayoutEffect(() => {
+    const el = tpBodyRef.current;
+    if (!el) return;
+    const sync = () => {
+      const scrollable = el.scrollHeight > el.clientHeight + 1;
+      setTpScrollable((prev) => (prev === scrollable ? prev : scrollable));
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, [transcript, viewEntryId, peekOpen, panelPinned]);
   const liveClass = listening ? (paused ? "is-paused" : "is-live") : "";
   const head = (
     <div className="overlay-head">
@@ -926,7 +950,7 @@ export default function Overlay() {
                 <span className="suggested-label">Suggested answer</span>
                 <span className="suggested-source">{entry.source}</span>
               </div>
-              <div className="overlay-a">{entry.answer}</div>
+              <Markdown className="overlay-a">{entry.answer}</Markdown>
               <div className="follow-row">
                 <span className="follow-label">Follow-ups</span>
                 {FOLLOW_UPS.map((f) => (
@@ -1062,7 +1086,7 @@ export default function Overlay() {
               </button>
             </div>
 
-            <div className="tp-body">
+            <div className={tpScrollable ? "tp-body has-scrollbar" : "tp-body"} ref={tpBodyRef}>
               {detailEntry ? (
                 <div className="tp-detail">
                   <div className="tp-detail-meta">
@@ -1076,7 +1100,7 @@ export default function Overlay() {
                         <span className="suggested-label">Suggested answer</span>
                         <span className="suggested-source">{detailEntry.answer.source}</span>
                       </div>
-                      <p className="tp-detail-a">{detailEntry.answer.answer}</p>
+                      <Markdown className="tp-detail-a">{detailEntry.answer.answer}</Markdown>
                     </>
                   ) : (
                     <div className="tp-pending">
@@ -1091,28 +1115,37 @@ export default function Overlay() {
                 <div className="tp-empty">
                   <ScrollText size={22} aria-hidden="true" />
                   <strong>No transcript yet</strong>
-                  <span>Start listening and every line from this meeting appears here. Hover a line to preview its answer.</span>
+                  <span>Start listening and every line from this meeting appears here. Hover the left half of a line to preview its answer.</span>
                 </div>
               ) : (
                 <ul className="tp-list">
-                  {transcript.map((t) => (
-                    <li key={t.id}>
-                      <button type="button" className={`tp-item ${t.is_question ? "is-q" : ""}`}
-                        title={t.answer
-                          ? "Hover to preview the answer · click to lock it open"
-                          : "Hover or click to view this line"}
-                        onMouseEnter={() => previewEntry(t.id)}
-                        onFocus={() => previewEntry(t.id)}
-                        onClick={() => lockEntry(t.id)}>
-                        <span className="tp-item-top">
-                          <span className={`tp-mark ${t.answer ? "answered" : t.is_question ? "question" : "note"}`} aria-hidden="true" />
-                          <span>{formatTime(t.created_at)}</span>
-                          <span className="tp-kind">{t.answer ? "Answer" : t.is_question ? "Question" : "Line"}</span>
-                        </span>
-                        <span className="tp-item-text">{truncateTranscript(t.text)}</span>
-                      </button>
-                    </li>
-                  ))}
+                  {orderedTranscript.map((t) => {
+                    const kind = t.answer ? "Answer" : t.is_question ? "Question" : "Line";
+                    const preview = truncateTranscript(t.text);
+                    return (
+                      <li key={t.id} className="tp-row">
+                        {/* Only the left half of each row is interactive, so the
+                            right half stays a safe wheel/drag zone that never
+                            swaps the list for the answer detail on hover. */}
+                        <button type="button" className="tp-item-hit"
+                          aria-label={`${formatTime(t.created_at)} ${kind}: ${preview}`}
+                          title={t.answer
+                            ? "Left half: hover to preview the answer · click to lock it open"
+                            : "Left half: hover or click to view this line"}
+                          onMouseEnter={() => previewEntry(t.id)}
+                          onFocus={() => previewEntry(t.id)}
+                          onClick={() => lockEntry(t.id)} />
+                        <div className={`tp-item ${t.is_question ? "is-q" : ""}`} aria-hidden="true">
+                          <span className="tp-item-top">
+                            <span className={`tp-mark ${t.answer ? "answered" : t.is_question ? "question" : "note"}`} aria-hidden="true" />
+                            <span>{formatTime(t.created_at)}</span>
+                            <span className="tp-kind">{kind}</span>
+                          </span>
+                          <span className="tp-item-text">{preview}</span>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>

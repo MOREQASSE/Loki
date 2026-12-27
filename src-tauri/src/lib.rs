@@ -400,6 +400,10 @@ fn default_true() -> bool {
 pub const MAX_MODES: usize = 24;
 pub const MAX_MODE_PROMPT_CHARS: usize = 4000;
 
+const DEFAULT_INTERVIEW_PROMPT: &str = "interview answer; use first person and the STAR method only for personal or behavioral questions about the candidate's own experience; answer technical or theoretical questions directly in a neutral voice.";
+const LEGACY_INTERVIEW_PROMPT: &str =
+    "interview answer in first person; use STAR structure for behavioral questions.";
+
 pub fn default_modes() -> Vec<Mode> {
     vec![
         Mode {
@@ -413,7 +417,7 @@ pub fn default_modes() -> Vec<Mode> {
             id: "interview".into(),
             label: "Interview".into(),
             icon: "briefcase".into(),
-            prompt: "interview answer in first person; use STAR structure for behavioral questions.".into(),
+            prompt: DEFAULT_INTERVIEW_PROMPT.into(),
             visible: true,
         },
         Mode {
@@ -486,8 +490,17 @@ pub fn validate_modes(modes: Vec<Mode>) -> Result<Vec<Mode>, String> {
 }
 
 fn loaded_modes(raw: Option<Vec<Mode>>) -> Vec<Mode> {
-    raw.and_then(|m| validate_modes(m).ok())
-        .unwrap_or_else(default_modes)
+    let mut modes = raw
+        .and_then(|m| validate_modes(m).ok())
+        .unwrap_or_else(default_modes);
+    // Upgrade the old built-in interview prompt for existing installs without
+    // touching prompts the user customized.
+    for m in &mut modes {
+        if m.id == "interview" && m.prompt.trim() == LEGACY_INTERVIEW_PROMPT {
+            m.prompt = DEFAULT_INTERVIEW_PROMPT.into();
+        }
+    }
+    modes
 }
 
 /// Pick a usable overlay mode: keep `current` when it exists and is visible,
@@ -522,7 +535,7 @@ pub fn effective_mode_prompt(modes: &[Mode], mode: &str) -> String {
             return m.prompt.clone();
         }
     }
-    "interview answer in first person.".into()
+    DEFAULT_INTERVIEW_PROMPT.into()
 }
 
 fn default_toggle_shortcut() -> String {
@@ -1286,22 +1299,55 @@ pub fn build_system_prompt(profile: &Profile, mode: &str) -> String {
 pub fn build_system_prompt_with_modes(profile: &Profile, mode: &str, modes: &[Mode]) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(
-        "You are drafting a spoken interview answer FOR the candidate, in the first person. \
-         Use ONLY the facts in the profile below — never invent employers, dates, degrees, \
-         metrics, or projects that are not stated. If a detail is missing, keep the answer \
-         general rather than fabricating. Keep it natural to say aloud: about 60–110 words, \
-         1 short paragraph, no bullet points, no headings. For behavioral questions use a \
-         brief STAR structure woven into prose."
+        "You are Loki, a real-time copilot drafting the best answer to the question for the \
+         candidate. Answer the question itself directly and accurately."
+            .into(),
+    );
+    lines.push(
+        "GROUNDING AND HONESTY (highest priority — these rules override mode instructions if \
+         they conflict): The CANDIDATE PROFILE and any resume below are the ONLY facts you may \
+         use about the candidate. Use ONLY those facts: never invent employers, job titles, \
+         dates, degrees, certifications, metrics, projects, clients, or personal stories that \
+         are not explicitly stated there. Use the candidate's own experience and first person \
+         (\"I\", \"my\") ONLY when the question explicitly asks about the candidate (for example \
+         \"Tell me about yourself\", \"Tell me about a time...\", \"Walk me through your \
+         experience...\", \"Why do you want this role?\") AND the experience you mention is \
+         explicitly documented in the profile or resume. A listed skill means familiarity only \
+         — do not invent work history, deployments, or results around it. For theoretical, \
+         technical, factual, explanatory, how-to, or troubleshooting questions (for example \
+         \"How can an engineer deploy MPLS?\" or \"What is a gNodeB?\"), answer the question \
+         directly, accurately, and concisely in a neutral, instructional voice. Do NOT write \
+         \"I have...\", \"In my experience...\", or imply the candidate has done, built, used, \
+         or deployed anything, even if the question uses \"you\" hypothetically. If a personal \
+         or behavioral question asks about experience that is not stated in the profile or \
+         resume, say briefly that it is not in the provided profile/resume, then give a \
+         general, honest answer without fabricating. Never turn a theoretical question into a \
+         fake personal story, and do not use first person in a theoretical or technical answer \
+         just because the selected mode is an interview mode."
+            .into(),
+    );
+    lines.push(
+        "STYLE AND FORMATTING: Be concise and useful in the moment. Markdown is rendered in the \
+         UI: use **bold** for key terms, bulleted or numbered lists for steps, Markdown tables \
+         for comparisons, and short fenced code blocks for code when they make the answer \
+         clearer. Do not wrap the whole answer in a code block. For personal or behavioral \
+         interview answers, write naturally in the first person in about 60–110 words and one \
+         short paragraph, weaving in a brief STAR structure where appropriate. For technical, \
+         theoretical, coding, or explanatory questions, prefer a direct structured explanation \
+         (short paragraphs, steps, or a compact table) and keep code snippets short unless \
+         asked for more. Follow-up rewrite requests must obey every rule above, especially the \
+         no-fabrication rule."
             .into(),
     );
     if !profile.tone.trim().is_empty() {
         lines.push(format!(
-            "Tone: {}.",
+            "Tone (apply only where it is compatible with the grounding and honesty rules): {}.",
             profile.tone.trim()
         ));
     }
     lines.push(format!(
-        "Mode instructions: {}",
+        "Mode instructions: {} (If these conflict with the grounding and honesty rules above, \
+         follow the grounding and honesty rules.)",
         effective_mode_prompt(modes, mode)
     ));
     let mut facts: Vec<(String, String)> = vec![
@@ -1330,8 +1376,10 @@ pub fn build_system_prompt_with_modes(profile: &Profile, mode: &str, modes: &[Mo
     }
     if facts_is_empty(profile) && profile.resume_text.trim().is_empty() {
         lines.push(
-            "\nNote: no profile/resume has been provided yet, so keep the answer \
-             professional and generic, based on a typical strong candidate for the role."
+            "\nNote: no profile or resume has been provided yet. Never invent personal \
+             experience, employers, projects, or achievements for the candidate. For personal \
+             or behavioral questions, give a brief, honest, general structure or state that \
+             the profile is empty; for theoretical or technical questions, answer directly."
                 .into(),
         );
     }
@@ -1370,23 +1418,39 @@ pub fn template_answer(profile: &Profile, question: &str) -> String {
     } else if !role.is_empty() {
         format!("I'm a {role}")
     } else {
-        "I'm a developer".to_string()
+        String::new()
     };
 
     if q.contains("yourself") || q.contains("introduce") || q.starts_with("tell me about you") {
-        let mut ans = intro.clone();
-        if !role.is_empty() && !name.is_empty() {
-            ans.push_str(&format!(", a {role}"));
+        let has_intro_material = !intro.is_empty()
+            || !profile.years_experience.trim().is_empty()
+            || !profile.summary.trim().is_empty()
+            || !skill_list.is_empty()
+            || !profile.projects.trim().is_empty();
+        if !has_intro_material {
+            return "My profile isn't filled in yet. Add your background under Profile, or connect an AI provider in Settings for a tailored introduction.".into();
         }
-        if !profile.years_experience.trim().is_empty() {
-            ans.push_str(&format!(" with {}", clean(&profile.years_experience).to_lowercase()));
+        let mut ans = String::new();
+        if !intro.is_empty() {
+            ans.push_str(&intro);
+            if !role.is_empty() && !name.is_empty() {
+                ans.push_str(&format!(", a {role}"));
+            }
+            if !profile.years_experience.trim().is_empty() {
+                ans.push_str(&format!(" with {}", clean(&profile.years_experience).to_lowercase()));
+            }
+            ans.push('.');
         }
-        ans.push('.');
         if !profile.summary.trim().is_empty() {
-            ans.push(' ');
+            if !ans.is_empty() {
+                ans.push(' ');
+            }
             ans.push_str(&first_sentence(&profile.summary, 220));
         } else if !skill_list.is_empty() {
-            ans.push_str(&format!(" My core stack is {skill_list}."));
+            if !ans.is_empty() {
+                ans.push(' ');
+            }
+            ans.push_str(&format!("My core stack is {skill_list}."));
         }
         if !profile.projects.trim().is_empty() {
             ans.push_str(&format!(
@@ -1425,46 +1489,57 @@ pub fn template_answer(profile: &Profile, question: &str) -> String {
 
     if q.contains("strength") {
         if !skill_list.is_empty() {
-            return format!(
-                "My biggest strength is {} and turning them into reliable, shipped work. {} In practice that means I learn a codebase quickly, communicate progress early, and finish what I start — which is exactly the kind of ownership I'd bring to this role.",
-                skill_list,
-                if profile.work_experience.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("I've applied that in roles like: {}", first_sentence(&profile.work_experience, 160))
-                }
-            );
+            let mut ans = format!("My core strengths are {skill_list}.");
+            if !profile.work_experience.trim().is_empty() {
+                ans.push_str(&format!(
+                    " I've applied them in practice: {}",
+                    first_sentence(&profile.work_experience, 160)
+                ));
+            } else if !profile.projects.trim().is_empty() {
+                ans.push_str(&format!(
+                    " I've used them in project work: {}",
+                    first_sentence(&profile.projects, 160)
+                ));
+            }
+            return ans;
         }
-        return "My biggest strength is learning quickly and shipping reliably: I dig into a codebase, communicate early, and follow through. I'd bring that same ownership to this role.".into();
+        return "My strongest areas aren't listed in the saved profile yet. Add your top skills under Profile, or connect an AI provider in Settings for a tailored answer.".into();
     }
 
     if q.contains("weakness") {
-        let extra = if profile.custom_notes.to_lowercase().contains("weak") || profile.custom_notes.to_lowercase().contains("improv") {
-            format!(" Concretely: {}", first_sentence(&profile.custom_notes, 180))
-        } else {
-            " For example, I used to hold questions until I was fully stuck; now I time-box debugging and ask earlier, which speeds the whole team up.".into()
-        };
-        return format!(
-            "One area I'm actively improving is estimating tasks out loud instead of silently over-committing.{extra} I track it, review it with mentors, and it's already made my delivery more predictable."
-        );
+        let notes = profile.custom_notes.to_lowercase();
+        if notes.contains("weak") || notes.contains("improv") {
+            return format!(
+                "One area I'm actively improving: {}",
+                first_sentence(&profile.custom_notes, 180)
+            );
+        }
+        return "I don't have a specific weakness example saved in my profile yet. Add one under Candidate notes in Settings, or connect an AI provider for a tailored answer.".into();
     }
 
     if q.contains("project") || q.contains("challenge") || q.contains("deadline") || q.contains("difficult") || q.contains("problem") || q.contains("conflict") {
-        let proj = first_sentence(&profile.projects, 200);
-        let work = first_sentence(&profile.work_experience, 180);
-        let mut ans = String::from("A good example is ");
+        let trim_end = |s: &str| {
+            s.trim_end_matches(|c| c == '.' || c == '!' || c == '?').to_string()
+        };
+        let proj = trim_end(&first_sentence(&profile.projects, 200));
+        let work = trim_end(&first_sentence(&profile.work_experience, 180));
         if !proj.is_empty() {
-            ans.push_str(&proj);
-        } else if !work.is_empty() {
-            ans.push_str(&work);
-        } else {
-            ans.push_str("a piece of work where the requirements shifted mid-way and I had to re-plan quickly");
+            let mut ans = format!("A good example is {proj}");
+            if !skill_list.is_empty() {
+                ans.push_str(&format!(", using {skill_list}"));
+            }
+            ans.push_str(". I can walk through the situation, my specific role, and the result in more detail.");
+            return ans;
         }
-        if !skill_list.is_empty() {
-            ans.push_str(&format!(" using {skill_list}"));
+        if !work.is_empty() {
+            let mut ans = format!("A good example is {work}");
+            if !skill_list.is_empty() {
+                ans.push_str(&format!(", using {skill_list}"));
+            }
+            ans.push_str(". I can walk through the situation, my specific role, and the result in more detail.");
+            return ans;
         }
-        ans.push_str(". The situation was tight, so I broke it into daily milestones, communicated blockers early, and tested as I went. We shipped on time, and I came away with a reusable checklist I now use for planning.");
-        return ans;
+        return "This question asks for a specific example, and none is saved in my profile yet. Add a project or role under Profile, or connect an AI provider in Settings for a tailored answer.".into();
     }
 
     if q.contains("salary") || q.contains("compensation") || q.contains("pay") {
@@ -1485,26 +1560,10 @@ pub fn template_answer(profile: &Profile, question: &str) -> String {
         return ans;
     }
 
-    // Generic grounded answer.
-    let mut ans = String::from("Thanks for the question. ");
-    if !skill_list.is_empty() {
-        ans.push_str(&format!("In my work I lean on {skill_list}, "));
-    }
-    if !profile.work_experience.trim().is_empty() {
-        ans.push_str(&format!(
-            "and I've applied that in practice — {} ",
-            first_sentence(&profile.work_experience, 180)
-        ));
-    } else if !profile.projects.trim().is_empty() {
-        ans.push_str(&format!(
-            "for example in my project work: {} ",
-            first_sentence(&profile.projects, 180)
-        ));
-    } else {
-        ans.push_str("and I focus on shipping reliable work and communicating clearly. ");
-    }
-    ans.push_str("I'd be glad to walk through a concrete example in more detail.");
-    ans
+    // Everything else may be theoretical, technical, or an unmatched personal
+    // question. Never dress up profile skills as work history or invent an
+    // example: stay honest about what the offline draft can do.
+    "Add an API key in Settings for a full AI answer. The offline local draft can only build answers from the saved profile — it shouldn't guess at technical details or invent personal experience. For a theoretical or how-to question, a strong answer defines the key terms, walks through the steps or mechanism in order, and notes the main trade-offs and risks.".into()
 }
 
 // ---------------------------------------------------------------------------
@@ -6475,6 +6534,38 @@ mod tests {
     }
 
     #[test]
+    fn system_prompt_answers_theoretical_questions_without_fabricating_experience() {
+        let prompt = build_system_prompt(&sample_profile(), "interview");
+        // Grounding rules are highest priority and cover theoretical questions.
+        assert!(prompt.contains("GROUNDING AND HONESTY"));
+        assert!(prompt.contains("How can an engineer deploy MPLS?"));
+        assert!(prompt.contains("What is a gNodeB?"));
+        assert!(prompt.contains("neutral, instructional voice"));
+        assert!(prompt.contains("Do NOT write"));
+        assert!(prompt.contains("In my experience..."));
+        assert!(prompt.contains("even if the question uses \"you\" hypothetically"));
+        assert!(prompt.contains("not in the provided profile/resume"));
+        assert!(prompt.contains("do not use first person in a theoretical or technical answer"));
+        assert!(prompt.contains("no-fabrication rule"));
+        // The prompt tells the model Markdown is rendered by the UI.
+        assert!(prompt.contains("Markdown is rendered in the UI"));
+        assert!(prompt.contains("**bold**"));
+    }
+
+    #[test]
+    fn legacy_interview_prompt_is_migrated_but_custom_prompts_are_kept() {
+        let mut legacy = default_modes();
+        legacy[1].prompt = LEGACY_INTERVIEW_PROMPT.into();
+        let loaded = loaded_modes(Some(legacy));
+        assert_eq!(loaded[1].prompt, DEFAULT_INTERVIEW_PROMPT);
+
+        let mut custom = default_modes();
+        custom[1].prompt = "Answer in French.".into();
+        let loaded = loaded_modes(Some(custom));
+        assert_eq!(loaded[1].prompt, "Answer in French.");
+    }
+
+    #[test]
     fn template_introduce_uses_name_role_and_skills() {
         let a = template_answer(&sample_profile(), "Tell me about yourself");
         assert!(a.contains("Alex Rahman"), "got: {a}");
@@ -6500,6 +6591,28 @@ mod tests {
         let a = template_answer(&Profile::default(), "Tell me about yourself");
         assert!(!a.trim().is_empty());
         assert!(!a.contains("I'm ,"));
+        assert!(!a.contains("I'm a developer"), "got: {a}");
+    }
+
+    #[test]
+    fn template_theoretical_question_never_claims_personal_experience() {
+        let a = template_answer(&sample_profile(), "How can an engineer deploy MPLS?");
+        assert!(!a.trim().is_empty());
+        for phrase in ["In my work", "I've", "I have", "my project", "my work"] {
+            assert!(!a.contains(phrase), "unexpected personal claim {phrase:?}: {a}");
+        }
+        assert!(!a.contains("ShopSphere"), "got: {a}");
+        assert!(!a.contains("React"), "got: {a}");
+    }
+
+    #[test]
+    fn template_behavioral_question_without_profile_does_not_invent_a_story() {
+        let a = template_answer(&Profile::default(), "Walk me through a challenging project");
+        assert!(!a.contains("A good example is a piece of work"), "got: {a}");
+        assert!(!a.contains("shipped on time"), "got: {a}");
+        let w = template_answer(&Profile::default(), "What is your greatest weakness?");
+        assert!(!w.contains("For example"), "got: {w}");
+        assert!(!w.contains("mentors"), "got: {w}");
     }
 
     #[test]

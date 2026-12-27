@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, fileToBase64, formatTime } from "./lib/api";
 import Aurora from "./components/Aurora";
 import LokiMark from "./components/LokiMark";
+import Markdown from "./components/Markdown";
 import ModelTag, { type ModelTagIconName } from "./components/ModelTag";
 import TitleBar from "./components/TitleBar";
 import Waveform from "./components/Waveform";
@@ -1258,7 +1259,7 @@ export default function App() {
                     <span className="badge">{current.source}</span>
                   </div>
                   <p className="question-text">“{current.question}”</p>
-                  <p className="answer-text">{current.answer}</p>
+                  <Markdown className="answer-text">{current.answer}</Markdown>
                   <div className="answer-actions">
                     <button type="button" className="btn sm" onClick={() => { void navigator.clipboard.writeText(current.answer); showToast("Answer copied."); }}>
                       <Copy size={14} /> Copy answer
@@ -1472,7 +1473,7 @@ export default function App() {
                       <span className="badge">{current.source}</span>
                     </div>
                     <p className="question-text">“{current.question}”</p>
-                    <p className="answer-text">{current.answer}</p>
+                    <Markdown className="answer-text">{current.answer}</Markdown>
                     <div className="answer-actions">
                       <button type="button" className="btn sm primary" onClick={() => { void navigator.clipboard.writeText(current.answer); showToast("Answer copied."); }}><Copy size={14} /> Copy answer</button>
                     </div>
@@ -1490,7 +1491,7 @@ export default function App() {
                   {feed.map((f) => (
                     <div className="feed-item" key={f.id}>
                       <div className="q">{f.question}</div>
-                      <div className="a">{f.answer}</div>
+                      <Markdown className="a">{f.answer}</Markdown>
                     </div>
                   ))}
                 </div>
@@ -2466,7 +2467,7 @@ export default function App() {
                         </div>
                         <span className="badge history-time">{formatTime(h.created_at)}</span>
                       </div>
-                      <p className="answer-text">{h.answer}</p>
+                      <Markdown className="answer-text">{h.answer}</Markdown>
                       <div className="history-foot">
                         <span className="badge">{h.source}</span>
                         <button type="button" className="btn sm" onClick={() => { void navigator.clipboard.writeText(h.answer); showToast("Copied."); }}>
