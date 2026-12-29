@@ -21,6 +21,20 @@ export type AudioSource = "mic" | "system" | "both";
 
 export type SttLanguage = "en" | "fr";
 
+export type ContextBudget = "compact" | "balanced" | "extended";
+
+export interface SessionContextPreview {
+  session_started_at: string;
+  total_turns: number;
+  included_turns: number;
+  omitted_turns: number;
+  text: string;
+  enabled: boolean;
+  budget: ContextBudget;
+  budget_label: string;
+  budget_chars: number;
+}
+
 export interface Settings {
   groq_api_key: string;
   gemini_api_key: string;
@@ -40,6 +54,10 @@ export interface Settings {
   audio_source: AudioSource; // mic | system | both
   hide_main_from_capture: boolean; // hide dashboard in screenshots / screen share
   hide_overlay_from_capture: boolean; // hide copilot overlay in screenshots / screen share
+  context_enabled: boolean; // send current-session context to LLM providers
+  context_budget: ContextBudget; // compact | balanced | extended
+  context_include_typed: boolean; // include typed questions and follow-ups
+  context_include_drafts: boolean; // include earlier AI drafts
   stt_model: string;
   overlay_opacity: number; // 0-100
   overlay_preset: TransparencyPreset;
@@ -254,6 +272,10 @@ export const defaultSettings: Settings = {
   audio_source: "both",
   hide_main_from_capture: false,
   hide_overlay_from_capture: false,
+  context_enabled: true,
+  context_budget: "balanced",
+  context_include_typed: true,
+  context_include_drafts: true,
   stt_model: "whisper-large-v3-turbo",
   overlay_opacity: 80,
   overlay_preset: "semi",

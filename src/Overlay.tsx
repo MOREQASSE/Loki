@@ -1075,7 +1075,7 @@ export default function Overlay() {
                 <span className="tp-count">{transcript.length}</span>
               )}
               {!detailEntry && transcript.length > 0 && (
-                <button type="button" className="tp-icon-btn danger" aria-label="Clear transcript" title="Clear transcript"
+                <button type="button" className="tp-icon-btn danger" aria-label="Clear session — transcript and AI context" title="Clear session — resets the transcript and what the AI remembers from this conversation"
                   onClick={clearTranscript}>
                   <Trash2 size={13} />
                 </button>

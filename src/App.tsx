@@ -17,11 +17,11 @@ import {
 import {
   DEFAULT_MODES, DEFAULT_SHORTCUTS, defaultSettings, emptyProfile,
   type AudioSource, type LanguageChangedMsg, type Mode, type OverlaySettingsMsg, type Profile,
-  type ProviderTestResult, type QaEntry, type Settings, type Shortcuts, type SttAvailabilityMsg,
-  type SttLanguage, type SttStatus, type TransparencyPreset,
+  type ProviderTestResult, type QaEntry, type SessionContextPreview, type Settings, type Shortcuts,
+  type SttAvailabilityMsg, type SttLanguage, type SttStatus, type TransparencyPreset,
 } from "./lib/types";
 import {
-  Activity, AlertTriangle, AudioLines, Check, ChevronDown, ChevronRight, Cloud, Copy, Download, Eye, EyeOff,
+  Activity, AlertTriangle, AudioLines, Braces, Check, ChevronDown, ChevronRight, Cloud, Copy, Download, Eye, EyeOff,
   FileText, History, Keyboard, KeyRound, Languages, LayoutDashboard, LoaderCircle, Mic, Pause, Play, Plus, Power,
   RotateCcw, Settings as SettingsIcon, ShieldCheck, Sparkles, Square, Trash2, User, WandSparkles, X, type LucideIcon,
 } from "lucide-react";
@@ -138,9 +138,9 @@ const OPACITY_PRESETS: Array<{ id: Exclude<TransparencyPreset, "custom">; label:
   { id: "opaque", label: "Solid" },
 ];
 
-function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label: string }) {
+function Toggle({ on, onChange, label, disabled = false }: { on: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
   return (
-    <button type="button" className={`toggle ${on ? "on" : ""}`} aria-label={label}
+    <button type="button" className={`toggle ${on ? "on" : ""}`} aria-label={label} disabled={disabled}
       aria-pressed={on} onClick={() => onChange(!on)} />
   );
 }
@@ -190,6 +190,22 @@ export default function App() {
   const [testingFb, setTestingFb] = useState(false);
   const [fbTest, setFbTest] = useState<ProviderTestResult | null>(null);
   const [showFallback, setShowFallback] = useState(false);
+  // Dev space: live session context summary + preview.
+  const [contextPreview, setContextPreview] = useState<SessionContextPreview | null>(null);
+  const [showContextPreview, setShowContextPreview] = useState(false);
+  const [confirmClearSession, setConfirmClearSession] = useState(false);
+
+  const refreshContextPreview = useCallback(async () => {
+    try {
+      setContextPreview(await api.getSessionContext());
+    } catch {
+      /* session preview is non-critical */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "settings") void refreshContextPreview();
+  }, [tab, refreshContextPreview]);
 
   // Reveal the fallback section when a fallback provider is already saved.
   useEffect(() => {
@@ -528,6 +544,14 @@ export default function App() {
     try {
       await api.saveSettings(next);
       await api.setOverlayFlags(next.always_on_top, next.click_through);
+      if (
+        "context_enabled" in patch ||
+        "context_budget" in patch ||
+        "context_include_typed" in patch ||
+        "context_include_drafts" in patch
+      ) {
+        await refreshContextPreview();
+      }
     } catch (e) { showToast(String(e), true); }
   };
 
@@ -2424,6 +2448,139 @@ export default function App() {
                       )}
                     </div>
                   </>
+                )}
+              </div>
+            </article>
+
+            <article className="card dev-space-card" style={{ marginTop: 16 }}>
+              <div className="card-head">
+                <div className="card-title-group">
+                  <span className="icon-tile sm"><Braces size={17} /></span>
+                  <div>
+                    <h3>Dev space</h3>
+                    <p className="sub">Advanced control over how Loki carries this session’s conversation into future answers. Changes save locally and apply to the next answer.</p>
+                  </div>
+                </div>
+                <span className="badge">Advanced</span>
+              </div>
+
+              <div className="switch-list">
+                <div className="switch-row">
+                  <div>
+                    <div className="t">Session context</div>
+                    <div className="d">Send earlier turns from this app run with each answer request. Stopping or restarting listening does not reset the conversation.</div>
+                  </div>
+                  <Toggle label="Session context" on={settings.context_enabled}
+                    onChange={(v) => void applyFlag({ context_enabled: v })} />
+                </div>
+              </div>
+
+              <div className={`dev-space-depth ${settings.context_enabled ? "" : "is-disabled"}`}>
+                <div className="dev-space-label">
+                  <span>Context depth</span>
+                  <span className="hint">Prompt budget for session turns · profile and resume are never reduced</span>
+                </div>
+                <div className="seg" role="group" aria-label="Context depth" aria-disabled={!settings.context_enabled}>
+                  {([
+                    { id: "compact", label: "Compact", chars: "6,000", tokens: "~1.5k tokens" },
+                    { id: "balanced", label: "Balanced", chars: "12,000", tokens: "~3k tokens" },
+                    { id: "extended", label: "Extended", chars: "24,000", tokens: "~6k tokens" },
+                  ] as const).map((opt) => (
+                    <button type="button" key={opt.id} disabled={!settings.context_enabled}
+                      className={settings.context_budget === opt.id ? "active" : ""}
+                      aria-pressed={settings.context_budget === opt.id}
+                      onClick={() => void applyFlag({ context_budget: opt.id })}>
+                      <span className="seg-copy">
+                        <strong>{opt.label}{opt.id === "balanced" ? " · default" : ""}</strong>
+                        <small>{opt.chars} chars · {opt.tokens}</small>
+                      </span>
+                      {settings.context_budget === opt.id && <span className="seg-check"><Check size={13} /></span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="switch-list">
+                <div className="switch-row">
+                  <div>
+                    <div className="t">Include typed questions</div>
+                    <div className="d">Add questions you type in Live Copilot or the overlay, and their answers, to the session timeline.</div>
+                  </div>
+                  <Toggle label="Include typed questions" on={settings.context_include_typed}
+                    disabled={!settings.context_enabled}
+                    onChange={(v) => void applyFlag({ context_include_typed: v })} />
+                </div>
+                <div className="switch-row">
+                  <div>
+                    <div className="t">Include earlier drafts</div>
+                    <div className="d">Let later answers see previous AI drafts for continuity. Drafts stay marked unverified and never become facts about you.</div>
+                  </div>
+                  <Toggle label="Include earlier drafts" on={settings.context_include_drafts}
+                    disabled={!settings.context_enabled}
+                    onChange={(v) => void applyFlag({ context_include_drafts: v })} />
+                </div>
+              </div>
+
+              <div className="dev-space-session">
+                <div className="dev-space-session-head">
+                  <div>
+                    <strong>Current session</strong>
+                    <div className="hint">
+                      {!contextPreview
+                        ? "Reading session…"
+                        : contextPreview.total_turns === 0
+                          ? "Nothing recorded yet. Spoken lines and typed questions will appear here."
+                          : settings.context_enabled
+                            ? `${contextPreview.included_turns} turn${contextPreview.included_turns === 1 ? "" : "s"} in context${contextPreview.omitted_turns > 0 ? ` · ${contextPreview.omitted_turns} older omitted at ${contextPreview.budget_label}` : ` at ${contextPreview.budget_label}`}`
+                            : `${contextPreview.total_turns} turn${contextPreview.total_turns === 1 ? "" : "s"} recorded · context is off, so nothing is sent`}
+                    </div>
+                  </div>
+                  <div className="dev-space-actions">
+                    <button type="button" className="btn sm" disabled={!contextPreview || contextPreview.total_turns === 0}
+                      aria-expanded={showContextPreview}
+                      onClick={() => { setShowContextPreview((v) => !v); void refreshContextPreview(); }}>
+                      <Eye size={14} /> {showContextPreview ? "Hide preview" : "Inspect"}
+                    </button>
+                    <button type="button" className="btn sm danger" disabled={!contextPreview || contextPreview.total_turns === 0}
+                      onClick={() => setConfirmClearSession(true)}>
+                      <Trash2 size={14} /> Clear session
+                    </button>
+                  </div>
+                </div>
+
+                {confirmClearSession && (
+                  <div className="dev-space-confirm" role="alertdialog" aria-label="Clear current session">
+                    <div>
+                      <strong>Start a fresh conversation?</strong>
+                      <p className="hint">This clears the spoken log and everything the AI remembers from this session, including typed questions. Saved History stays untouched. Only closing the app does this automatically.</p>
+                    </div>
+                    <div className="dev-space-actions">
+                      <button type="button" className="btn sm" onClick={() => setConfirmClearSession(false)}>Cancel</button>
+                      <button type="button" className="btn sm danger" onClick={() => {
+                        setConfirmClearSession(false);
+                        setShowContextPreview(false);
+                        void api.clearTranscript()
+                          .then(() => refreshContextPreview())
+                          .then(() => showToast("Session cleared."))
+                          .catch((e) => showToast(String(e), true));
+                      }}><Trash2 size={14} /> Clear session</button>
+                    </div>
+                  </div>
+                )}
+
+                {showContextPreview && contextPreview && (
+                  <div className="dev-space-preview">
+                    <div className="dev-space-preview-head">
+                      <span>What the next answer would see</span>
+                      <span className="badge">{contextPreview.budget_label} · {contextPreview.budget_chars.toLocaleString()} chars</span>
+                    </div>
+                    {!contextPreview.enabled
+                      ? <p className="hint">Session context is off. Turn it on to include recorded turns in the next answer.</p>
+                      : contextPreview.text
+                        ? <pre>{contextPreview.text}</pre>
+                        : <p className="hint">No turns are included with the current options. Spoken lines are always eligible; enable typed questions or earlier drafts to widen the preview.</p>}
+                    <p className="hint">Preview only shows session turns. The immutable system prompt with your profile and resume is sent separately. The current question is added after this block.</p>
+                  </div>
                 )}
               </div>
             </article>

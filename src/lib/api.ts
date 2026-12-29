@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AnswerResult, AppState, AudioSource, Mode, ModelStatus, Profile, ProviderTestResult, QaEntry, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
+import type { AnswerResult, AppState, AudioSource, Mode, ModelStatus, Profile, ProviderTestResult, QaEntry, SessionContextPreview, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
 
 export const api = {
   loadState: () => invoke<AppState>("load_state"),
@@ -46,6 +46,7 @@ export const api = {
   saveShortcuts: (shortcuts: Shortcuts) => invoke<Shortcuts>("save_shortcuts", { shortcuts }),
   getTranscript: () => invoke<TranscriptEntry[]>("get_transcript"),
   clearTranscript: () => invoke<void>("clear_transcript"),
+  getSessionContext: () => invoke<SessionContextPreview>("get_session_context"),
 };
 
 export function fileToBase64(file: File): Promise<string> {

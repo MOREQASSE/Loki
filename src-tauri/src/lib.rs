@@ -1,3 +1,4 @@
+mod context;
 mod vad;
 #[cfg(test)]
 mod stt_bench;
@@ -222,6 +223,19 @@ pub struct SettingsRaw {
     /// Default false = shown.
     #[serde(default)]
     pub hide_overlay_from_capture: bool,
+    /// Session context (Dev space). Defaults preserve the full context behaviour.
+    #[serde(default = "default_true")]
+    pub context_enabled: bool,
+    #[serde(default = "default_context_budget")]
+    pub context_budget: String,
+    #[serde(default = "default_true")]
+    pub context_include_typed: bool,
+    #[serde(default = "default_true")]
+    pub context_include_drafts: bool,
+}
+
+fn default_context_budget() -> String {
+    "balanced".into()
 }
 
 fn default_overlay_mode() -> String {
@@ -263,6 +277,10 @@ impl Default for SettingsRaw {
             audio_source: default_audio_source(),
             hide_main_from_capture: false,
             hide_overlay_from_capture: false,
+            context_enabled: true,
+            context_budget: default_context_budget(),
+            context_include_typed: true,
+            context_include_drafts: true,
         }
     }
 }
@@ -311,6 +329,14 @@ pub struct SettingsPublic {
     pub audio_source: String,
     pub hide_main_from_capture: bool,
     pub hide_overlay_from_capture: bool,
+    #[serde(default = "default_true")]
+    pub context_enabled: bool,
+    #[serde(default = "default_context_budget")]
+    pub context_budget: String,
+    #[serde(default = "default_true")]
+    pub context_include_typed: bool,
+    #[serde(default = "default_true")]
+    pub context_include_drafts: bool,
 }
 
 fn mask_hint(key: &str) -> String {
@@ -362,6 +388,10 @@ fn to_public(s: &SettingsRaw) -> SettingsPublic {
         audio_source: s.audio_source.clone(),
         hide_main_from_capture: s.hide_main_from_capture,
         hide_overlay_from_capture: s.hide_overlay_from_capture,
+        context_enabled: s.context_enabled,
+        context_budget: s.context_budget.clone(),
+        context_include_typed: s.context_include_typed,
+        context_include_drafts: s.context_include_drafts,
     }
 }
 
@@ -891,6 +921,13 @@ struct Data {
     is_listening: bool,
     /// Runtime-only: true while the active session's transcriber is paused.
     is_paused: bool,
+    /// Runtime-only conversation timeline for the current app-run session.
+    session_turns: Vec<context::SessionTurn>,
+    turn_seq: u64,
+    /// Bumped when the user clears the session so in-flight answers cannot
+    /// attach themselves to the fresh conversation.
+    session_epoch: u64,
+    session_started_at: String,
 }
 
 impl Default for Data {
@@ -906,6 +943,10 @@ impl Default for Data {
             overlay_mouse_override: false,
             is_listening: false,
             is_paused: false,
+            session_turns: Vec::new(),
+            turn_seq: 0,
+            session_epoch: 0,
+            session_started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
     }
 }
@@ -1099,6 +1140,10 @@ fn load_data(dir: &PathBuf) -> Data {
         overlay_mouse_override: false,
         is_listening: false,
         is_paused: false,
+        session_turns: Vec::new(),
+        turn_seq: 0,
+        session_epoch: 0,
+        session_started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
     }
 }
 
@@ -1131,6 +1176,54 @@ pub fn preset_opacity(name: &str) -> Option<u8> {
     }
 }
 
+fn starts_with_term(text: &str, term: &str) -> bool {
+    match text.strip_prefix(term) {
+        Some(rest) => rest
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric() && c != '\'')
+            .unwrap_or(true),
+        None => false,
+    }
+}
+
+/// Remove spoken lead-ins such as "Hello,", "Okay now", "So,", "Great —" and
+/// "Please" that often precede a real question or request. Longest phrases
+/// come first so "thank you" is removed as one unit instead of just "thanks".
+fn strip_request_lead_ins(mut text: &str) -> &str {
+    const LEAD_INS: &[&str] = &[
+        "one more question", "quick question", "next question", "last question",
+        "final question", "another question", "thank you for that", "thanks for that",
+        "thank you", "thanks", "all right", "alright then", "okay then", "ok then",
+        "okay so", "ok so", "i see", "got it", "fair enough", "sounds good",
+        "makes sense", "that makes sense", "excuse me", "sorry", "oh", "ah", "um", "uh",
+        "hello there", "hello", "hi there", "hi", "hey there", "hey", "there", "okay", "ok",
+        "alright", "sure", "great", "good", "nice", "perfect", "cool", "awesome",
+        "excellent", "wonderful", "right", "well", "so", "now", "and", "but", "then",
+        "also", "please", "kindly", "yeah", "yes", "yep", "question",
+        // French spoken lead-ins
+        "s'il vous plaît", "s'il te plaît", "merci beaucoup", "merci", "alors", "bon",
+        "ben", "euh", "voilà", "donc", "maintenant", "écoutez", "écoute",
+    ];
+    loop {
+        let before = text;
+        text = text.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '.' | '!' | ':' | ';' | '-' | '—' | '…')
+        });
+        for lead in LEAD_INS {
+            if starts_with_term(text, lead) {
+                text = &text[lead.len()..];
+                break;
+            }
+        }
+        if text == before {
+            return text;
+        }
+    }
+}
+
+/// True for questions *and* polite or imperative requests ("Tell me…",
+/// "Okay now walk me through…") that need an answer even without "?".
 pub fn is_question_like(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     if t.split_whitespace().count() < 3 {
@@ -1139,29 +1232,42 @@ pub fn is_question_like(text: &str) -> bool {
     if t.contains('?') {
         return true;
     }
+    let t = strip_request_lead_ins(&t);
+    if t.split_whitespace().count() < 2 {
+        return false;
+    }
     const STARTERS: &[&str] = &[
-        // English
-        "what", "why", "how", "when", "where", "who", "tell", "describe", "explain", "can you",
-        "could you", "walk me", "introduce", "give", "share", "talk about", "have you", "do you",
-        "are you", "would you", "will you", "is it", "is there", "are there", "what's", "how's",
-        // French (accent-aware)
+        // English question openers and polite request forms
+        "what", "what's", "why", "how", "how's", "when", "where", "who", "who's", "whom",
+        "whose", "which", "can you", "could you", "would you", "would you mind",
+        "do you mind", "will you", "do you", "does", "did you", "are you", "is it", "is there",
+        "are there", "have you", "has", "had", "should", "shall", "may", "you could", "you can",
+        "i'd like you to", "i would like you to", "i want you to", "i was wondering if",
+        // English imperative requests (the point is the request, not the grammar)
+        "tell me", "tell us", "tell me more", "tell us more", "describe", "explain",
+        "walk me through", "walk us through", "talk me through", "talk us through",
+        "talk about", "introduce", "introduce yourself", "give me", "give us",
+        "give an example", "share", "show me", "help me", "help us", "guide me",
+        "teach me", "summarize", "sum up", "outline", "compare", "contrast", "list",
+        "define", "clarify", "elaborate", "expand on", "repeat", "rephrase", "rewrite",
+        "shorten", "simplify", "continue", "go on", "keep going", "provide", "say more",
+        "name a", "name the", "give details",
+        // French question openers and request forms (accent-aware)
         "quoi", "pourquoi", "comment", "quand", "où", "qui", "que", "quest-ce", "qu'est-ce",
-        "quel", "quelle", "quels", "quelles", "combien", "est-ce", "est ce", "peux-tu", "peux tu",
-        "pouvez-vous", "pouvez vous", "pourrais-tu", "pourrais tu", "pourriez-vous",
-        "pourriez vous", "explique", "expliquez", "décris", "décrivez", "dites", "dis-moi",
-        "dis moi", "raconte", "racontez", "parle-moi", "parle moi", "parlez-moi", "parlez moi",
-        "présente", "présentez", "présente-toi", "présente toi", "donne", "donnez", "partage",
-        "partagez", "parlez-nous", "parlez nous", "as-tu", "as tu", "avez-vous", "avez vous",
-        "tu peux", "vous pouvez", "est-ce que", "qu'est-ce que", "peux-tu me", "pouvez-vous me",
+        "quel", "quelle", "quels", "quelles", "combien", "est-ce", "est ce", "peux-tu",
+        "peux tu", "pouvez-vous", "pouvez vous", "pourrais-tu", "pourrais tu",
+        "pourriez-vous", "pourriez vous", "explique", "expliquez", "décris", "décrivez",
+        "dites-moi", "dites moi", "dis-moi", "dis moi", "raconte", "racontez", "parle-moi",
+        "parle moi", "parlez-moi", "parlez moi", "présente", "présentez", "présente-toi",
+        "présente toi", "donne-moi", "donne moi", "donnez-moi", "donnez moi", "donne",
+        "donnez", "partage", "partagez", "parlez-nous", "parlez nous", "détaille",
+        "détaillez", "résume", "résumez", "développe", "développez", "clarifie",
+        "clarifiez", "montre-moi", "montrez-moi", "aide-moi", "aidez-moi", "continue",
+        "continuez", "répète", "répétez", "as-tu", "as tu", "avez-vous", "avez vous",
+        "tu peux", "vous pouvez", "est-ce que", "qu'est-ce que", "peux-tu me",
+        "pouvez-vous me",
     ];
-    STARTERS.iter().any(|s| match t.strip_prefix(s) {
-        Some(rest) => rest
-            .chars()
-            .next()
-            .map(|c| !c.is_alphanumeric())
-            .unwrap_or(false),
-        None => false,
-    })
+    STARTERS.iter().any(|s| starts_with_term(t, s))
 }
 
 pub fn encode_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
@@ -1789,9 +1895,24 @@ fn call_gemini(key: &str, model: &str, system: &str, user: &str) -> Result<Strin
         .ok_or_else(|| "Gemini returned an empty answer".to_string())
 }
 
-fn answer_question(data: &Data, question: &str) -> (String, String) {
+fn context_options(s: &SettingsRaw) -> context::ContextOptions {
+    context::ContextOptions {
+        enabled: s.context_enabled,
+        budget: context::normalize_budget(&s.context_budget),
+        include_typed: s.context_include_typed,
+        include_drafts: s.context_include_drafts,
+    }
+}
+
+fn answer_question(data: &Data, question: &str, before_seq: Option<u64>) -> (String, String) {
     let s = &data.settings;
-    let system = build_system_prompt_with_modes(&data.profile, &s.overlay_mode, &data.modes);
+    let bundle = context::build_context(&data.session_turns, before_seq, &context_options(s));
+    let mut system = build_system_prompt_with_modes(&data.profile, &s.overlay_mode, &data.modes);
+    if !bundle.text.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(context::CONTEXT_PROMPT_RULES);
+    }
+    let user_message = context::build_user_message(&bundle.text, question, "CURRENT QUESTION");
     let mut errors: Vec<String> = Vec::new();
     let mut tried_any = false;
     let selected = if LLM_PROVIDERS.contains(&s.llm_provider.as_str()) {
@@ -1816,7 +1937,7 @@ fn answer_question(data: &Data, question: &str) -> (String, String) {
         } else {
             catalog_model_or_default(&s.fallback_model, provider)
         };
-        match call_provider(provider, key, &model, &system, question) {
+        match call_provider(provider, key, &model, &system, &user_message) {
             Ok(a) => return (a, format!("{} · {}", provider_display(provider), model)),
             Err(e) => errors.push(e),
         }
@@ -1864,13 +1985,70 @@ fn transcribe_blocking(
     Ok(v["text"].as_str().unwrap_or("").trim().to_string())
 }
 
-fn generate_and_store(inner: &Arc<InnerState>, app: &AppHandle, question: &str) -> Result<QaEntry, String> {
+const MAX_SESSION_TURNS: usize = 500;
+
+/// Append a turn to the current app-run session and return (seq, session_epoch).
+fn record_session_turn(data: &mut Data, kind: &str, text: &str, is_question: bool) -> (u64, u64) {
+    let seq = data.turn_seq + 1;
+    data.turn_seq = seq;
+    let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    data.session_turns.push(context::SessionTurn {
+        seq,
+        kind: kind.into(),
+        text: text.to_string(),
+        created_at,
+        is_question,
+        answer: None,
+        answer_source: None,
+    });
+    context::trim_turns(&mut data.session_turns, MAX_SESSION_TURNS);
+    (seq, data.session_epoch)
+}
+
+fn attach_turn_answer(
+    data: &mut Data,
+    seq: u64,
+    epoch: u64,
+    answer: &str,
+    source: &str,
+) -> bool {
+    if data.session_epoch != epoch {
+        return false;
+    }
+    match data.session_turns.iter_mut().find(|t| t.seq == seq) {
+        Some(turn) => {
+            turn.answer = Some(answer.to_string());
+            turn.answer_source = Some(source.to_string());
+            true
+        }
+        None => false,
+    }
+}
+
+/// Generate and persist an answer. When `existing_turn` is provided (a spoken
+/// transcript turn already recorded by `flush_turn`), its answer is linked
+/// back to that turn; otherwise a new typed turn is recorded in the session.
+fn generate_and_store(
+    inner: &Arc<InnerState>,
+    app: &AppHandle,
+    question: &str,
+    existing_turn: Option<(u64, u64)>,
+) -> Result<QaEntry, String> {
     let q = question.trim();
     if q.is_empty() {
         return Err("Question is empty.".into());
     }
-    let snapshot = inner.data.lock().map_err(|e| e.to_string())?.clone();
-    let (answer, source) = answer_question(&snapshot, q);
+    // Record typed asks before snapshotting so they belong to the timeline,
+    // and build the prompt from one consistent snapshot of prior turns.
+    let (seq, epoch, snapshot) = {
+        let mut data = inner.data.lock().map_err(|e| e.to_string())?;
+        let (seq, epoch) = match existing_turn {
+            Some(pair) => pair,
+            None => record_session_turn(&mut data, context::KIND_TYPED, q, true),
+        };
+        (seq, epoch, data.clone())
+    };
+    let (answer, source) = answer_question(&snapshot, q, Some(seq));
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1878,12 +2056,17 @@ fn generate_and_store(inner: &Arc<InnerState>, app: &AppHandle, question: &str) 
     let entry = QaEntry {
         id: format!("{millis}-{}", q.len()),
         question: q.to_string(),
-        answer,
-        source,
+        answer: answer.clone(),
+        source: source.clone(),
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
     };
     {
         let mut data = inner.data.lock().map_err(|e| e.to_string())?;
+        if attach_turn_answer(&mut data, seq, epoch, &answer, &source) {
+            // The session may have been cleared while the provider was
+            // responding; the answer still belongs in History, but never in
+            // the fresh conversation's context.
+        }
         data.history.insert(0, entry.clone());
         data.history.truncate(200);
         persist(app, &data);
@@ -3824,7 +4007,7 @@ fn flush_turn(app: &AppHandle, inner: &Arc<InnerState>, epoch: u64, text: String
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let (auto_answer, entry_id, is_question) = match inner.data.lock() {
+    let (auto_answer, entry_id, is_question, turn_ref) = match inner.data.lock() {
         Ok(mut data) => {
             let auto_answer = data.settings.auto_answer;
             let seq = data.transcript_seq + 1;
@@ -3833,9 +4016,18 @@ fn flush_turn(app: &AppHandle, inner: &Arc<InnerState>, epoch: u64, text: String
             let entry = make_transcript_entry(id.clone(), &text, created_at.clone());
             let is_question = entry.is_question;
             push_transcript(&mut data.transcript, entry);
-            (auto_answer, id, is_question)
+            // Every finalized spoken line enters the session timeline,
+            // whether or not it is a question or auto-answer is enabled.
+            let (turn_seq, turn_epoch) =
+                record_session_turn(&mut data, context::KIND_SPOKEN, &text, is_question);
+            (auto_answer, id, is_question, Some((turn_seq, turn_epoch)))
         }
-        Err(_) => (true, format!("t{millis}-0"), is_question_like(&text)),
+        Err(_) => (
+            true,
+            format!("t{millis}-0"),
+            is_question_like(&text),
+            None,
+        ),
     };
     let _ = app.emit(
         "copilot-transcript",
@@ -3853,7 +4045,7 @@ fn flush_turn(app: &AppHandle, inner: &Arc<InnerState>, epoch: u64, text: String
             if !session_active(&inner, epoch) {
                 return;
             }
-            match generate_and_store(&inner, &app, &text) {
+            match generate_and_store(&inner, &app, &text, turn_ref) {
                 Ok(entry) => {
                     if !session_active(&inner, epoch) {
                         return;
@@ -4605,6 +4797,10 @@ fn save_settings(app: AppHandle, state: State<'_, Shared>, settings: SettingsPub
         }
         s.hide_main_from_capture = settings.hide_main_from_capture;
         s.hide_overlay_from_capture = settings.hide_overlay_from_capture;
+        s.context_enabled = settings.context_enabled;
+        s.context_budget = context::normalize_budget(&settings.context_budget);
+        s.context_include_typed = settings.context_include_typed;
+        s.context_include_drafts = settings.context_include_drafts;
         s.stt_model = settings.stt_model;
         s.overlay_opacity = settings.overlay_opacity.min(100);
         s.overlay_preset = settings.overlay_preset;
@@ -4830,7 +5026,7 @@ async fn generate_answer(
     let inner2 = inner.clone();
     let app2 = app.clone();
     let q = question.clone();
-    let entry = tauri::async_runtime::spawn_blocking(move || generate_and_store(&inner, &app2, &q))
+    let entry = tauri::async_runtime::spawn_blocking(move || generate_and_store(&inner, &app2, &q, None))
         .await
         .map_err(|e| format!("Answer task failed: {e}"))??;
     reapply_click_through_after_answer(&app, &inner2);
@@ -4927,6 +5123,50 @@ fn save_shortcuts(
     Ok(next)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionContextPreview {
+    pub session_started_at: String,
+    pub total_turns: usize,
+    pub included_turns: usize,
+    pub omitted_turns: usize,
+    pub text: String,
+    pub enabled: bool,
+    pub budget: String,
+    pub budget_label: String,
+    pub budget_chars: usize,
+}
+
+#[tauri::command]
+fn get_session_context(state: State<'_, Shared>) -> SessionContextPreview {
+    let data = match state.0.data.lock() {
+        Ok(d) => d.clone(),
+        Err(_) => return SessionContextPreview {
+            session_started_at: String::new(),
+            total_turns: 0,
+            included_turns: 0,
+            omitted_turns: 0,
+            text: String::new(),
+            enabled: true,
+            budget: "balanced".into(),
+            budget_label: "Balanced".into(),
+            budget_chars: context::BUDGET_BALANCED,
+        },
+    };
+    let options = context_options(&data.settings);
+    let bundle = context::build_context(&data.session_turns, None, &options);
+    SessionContextPreview {
+        session_started_at: data.session_started_at.clone(),
+        total_turns: data.session_turns.len(),
+        included_turns: bundle.included_turns,
+        omitted_turns: bundle.omitted_turns,
+        text: bundle.text,
+        enabled: options.enabled,
+        budget_label: context::budget_label(&options.budget).into(),
+        budget_chars: context::budget_chars(&options.budget),
+        budget: options.budget,
+    }
+}
+
 #[tauri::command]
 fn get_transcript(state: State<'_, Shared>) -> Vec<TranscriptEntry> {
     state
@@ -4942,6 +5182,10 @@ fn clear_transcript(app: AppHandle, state: State<'_, Shared>) -> Result<(), Stri
     {
         let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
         data.transcript.clear();
+        data.session_turns.clear();
+        data.turn_seq = 0;
+        data.session_epoch = data.session_epoch.wrapping_add(1);
+        data.session_started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     }
     let _ = app.emit("transcript-cleared", serde_json::json!({}));
     Ok(())
@@ -6369,6 +6613,7 @@ pub fn run() {
             save_shortcuts,
             get_transcript,
             clear_transcript,
+            get_session_context,
             set_overlay_opacity,
             set_overlay_flags,
             set_capture_privacy,
@@ -6470,6 +6715,22 @@ mod tests {
         assert!(!is_question_like("Thanks, that sounds good"));
         assert!(!is_question_like("Okay"));
         assert!(!is_question_like(""));
+        // Genuine requests are not always grammatical questions: greetings,
+        // fillers and imperatives must still trigger an answer.
+        assert!(is_question_like("Hello, tell me more about your last year's internship."));
+        assert!(is_question_like("Okay now tell me the solution."));
+        assert!(is_question_like("Okay and what was the solution"));
+        assert!(is_question_like("So, walk me through your project"));
+        assert!(is_question_like("Please describe your role"));
+        assert!(is_question_like("Thank you. Can you elaborate on that"));
+        assert!(is_question_like("Tell me, what was the hardest part"));
+        assert!(is_question_like("Could you please give an example"));
+        // Statements and reported speech must not trigger auto-answers.
+        assert!(!is_question_like("I want to tell you about my project"));
+        assert!(!is_question_like("Let me tell you about our stack"));
+        assert!(!is_question_like("We can tell the client tomorrow"));
+        assert!(!is_question_like("She asked me to describe the process"));
+        assert!(!is_question_like("Yes, we use Rust"));
         // French questions (with and without a question mark).
         assert!(is_question_like("Pouvez-vous me décrire votre expérience avec React"));
         assert!(is_question_like("Expliquez-moi la différence entre un processus et un thread"));
@@ -6477,6 +6738,10 @@ mod tests {
         assert!(is_question_like("Parlez-moi de vous"));
         assert!(!is_question_like("Merci beaucoup"));
         assert!(!is_question_like("D'accord"));
+        assert!(is_question_like("Alors, racontez-moi votre parcours"));
+        assert!(is_question_like("Bon, expliquez-moi ce projet"));
+        assert!(is_question_like("Merci. Pouvez-vous donner un exemple"));
+        assert!(!is_question_like("Je peux vous raconter ce projet"));
     }
 
     #[test]
@@ -7695,6 +7960,32 @@ mod tests {
         }
         assert_eq!(list.len(), MAX_TRANSCRIPT_ENTRIES);
         assert_eq!(list[0].id, "x5");
+    }
+
+    #[test]
+    fn session_timeline_records_ordered_turns_and_isolates_clears() {
+        let mut d = Data::default();
+        let (seq1, epoch) = record_session_turn(&mut d, context::KIND_SPOKEN, "Tell me about Rust.", true);
+        let (seq2, _) = record_session_turn(&mut d, context::KIND_TYPED, "Make it shorter.", true);
+        assert_eq!((seq1, seq2), (1, 2));
+        assert_eq!(d.session_turns.len(), 2);
+
+        assert!(attach_turn_answer(&mut d, seq1, epoch, "A systems language.", "Groq"));
+        assert_eq!(d.session_turns[0].answer.as_deref(), Some("A systems language."));
+
+        // Clearing the session bumps the epoch; an answer generated before the
+        // clear must not attach to a fresh turn with the same sequence number.
+        d.session_turns.clear();
+        d.turn_seq = 0;
+        d.session_epoch += 1;
+        let (new_seq, _) = record_session_turn(&mut d, context::KIND_TYPED, "New conversation.", true);
+        assert_eq!(new_seq, 1);
+        assert!(!attach_turn_answer(&mut d, 1, epoch, "stale draft", "Groq"));
+        assert!(d.session_turns[0].answer.is_none());
+
+        let opts = context_options(&d.settings);
+        assert!(opts.enabled && opts.include_typed && opts.include_drafts);
+        assert_eq!(opts.budget, "balanced");
     }
 
     trait ApproxEq {
