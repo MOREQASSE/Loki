@@ -2445,16 +2445,31 @@ export default function App() {
               </div>
 
               <div className="field settings-source-field">
-                <label>Audio source</label>
-                <div className="pills source-seg" role="group" aria-label="Audio source">
-                  <button type="button" className={`pill ${audioSource === "mic" ? "active" : ""}`} aria-pressed={audioSource === "mic"}
-                    onClick={() => void pickAudioSource("mic")}><SourceGlyph id="mic" size={14} /> Microphone</button>
-                  <button type="button" className={`pill ${audioSource === "system" ? "active" : ""}`} aria-pressed={audioSource === "system"}
-                    onClick={() => void pickAudioSource("system")}><SourceGlyph id="system" size={14} /> System audio only</button>
-                  <button type="button" className={`pill ${audioSource === "both" ? "active" : ""}`} aria-pressed={audioSource === "both"}
-                    onClick={() => void pickAudioSource("both")}><SourceGlyph id="both" size={14} /> Mic + system audio</button>
+                <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                    <label>Audio source</label>
+                    <div className="pills source-seg" role="group" aria-label="Audio source">
+                      <button type="button" className={`pill ${audioSource === "mic" ? "active" : ""}`} aria-pressed={audioSource === "mic"}
+                        onClick={() => void pickAudioSource("mic")}><SourceGlyph id="mic" size={14} /> Microphone</button>
+                      <button type="button" className={`pill ${audioSource === "system" ? "active" : ""}`} aria-pressed={audioSource === "system"}
+                        onClick={() => void pickAudioSource("system")}><SourceGlyph id="system" size={14} /> System audio only</button>
+                      <button type="button" className={`pill ${audioSource === "both" ? "active" : ""}`} aria-pressed={audioSource === "both"}
+                        onClick={() => void pickAudioSource("both")}><SourceGlyph id="both" size={14} /> Mic + system audio</button>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                    <label>Default overlay tab</label>
+                    <div className="pills source-seg" role="group" aria-label="Default overlay tab">
+                      <button type="button" className={`pill ${settings.overlay_default_view === "listen" ? "active" : ""}`}
+                        aria-pressed={settings.overlay_default_view === "listen"}
+                        onClick={() => void applyFlag({ overlay_default_view: "listen" })}><Mic size={14} /> Listen</button>
+                      <button type="button" className={`pill ${settings.overlay_default_view === "ask" ? "active" : ""}`}
+                        aria-pressed={settings.overlay_default_view === "ask"}
+                        onClick={() => void applyFlag({ overlay_default_view: "ask" })}><Sparkles size={14} /> Ask</button>
+                    </div>
+                  </div>
                 </div>
-                <span className="hint">{audioSourceHint(audioSource)} Restarts capture automatically if Loki is already listening.</span>
+                <span className="hint">{audioSourceHint(audioSource)} Default tab: Listen.</span>
               </div>
 
               <div className="preview-stage" aria-label="Overlay transparency preview">

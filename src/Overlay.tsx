@@ -4,10 +4,10 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  AlertTriangle, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronUp, Copy, Languages, LoaderCircle,
-  Mic, Minus, PanelRight, Pause, Play, RefreshCw, ScrollText, Sparkles, Square, Trash2, X,
+  AlertTriangle, ArrowLeft, ArrowUp, ArrowUpRight, Camera, Check, ChevronDown, ChevronLeft, ChevronUp, Copy, Languages, LoaderCircle,
+  Mic, Minus, PanelRight, Paperclip, Pause, Play, RefreshCw, ScrollText, Sparkles, Square, Trash2, X,
 } from "lucide-react";
-import { api, formatTime } from "./lib/api";
+import { api, fileToBase64, formatTime } from "./lib/api";
 import LokiMark from "./components/LokiMark";
 import Markdown from "./components/Markdown";
 import ModelTag, { type ModelTagIconName } from "./components/ModelTag";
@@ -21,8 +21,8 @@ import {
 } from "./lib/logic";
 import {
   DEFAULT_MODES, DEFAULT_SHORTCUTS, defaultOverlayLayout,
-  type AppState, type AudioSource, type LanguageChangedMsg, type Mode, type OverlayLayout,
-  type OverlaySettingsMsg, type PinnedQuestion, type PinnedQuestionsMsg, type QaEntry, type Settings,
+  type AppState, type AskAttachment, type AskMessage, type AudioSource, type LanguageChangedMsg, type Mode, type OverlayLayout,
+  type OverlaySettingsMsg, type OverlayView, type PinnedQuestion, type PinnedQuestionsMsg, type QaEntry, type Settings,
   type Shortcuts, type SttAvailabilityMsg, type SttLanguage, type SttStatus, type TranscriptEntry,
   type TranscriptLineMsg,
 } from "./lib/types";
@@ -60,6 +60,21 @@ const GROQ_STT_META: { name: string; tag: string; tagIcon: ModelTagIconName } = 
   tagIcon: "api",
 };
 
+function providerLabel(provider: string): string {
+  switch ((provider || "").toLowerCase()) {
+    case "groq":
+      return "Groq";
+    case "openrouter":
+      return "OpenRouter";
+    case "gemini":
+      return "Gemini";
+    case "local":
+      return "Local";
+    default:
+      return provider || "AI";
+  }
+}
+
 export default function Overlay() {
   const [opacity, setOpacity] = useState(80);
   const [preset, setPreset] = useState("semi");
@@ -91,6 +106,8 @@ export default function Overlay() {
   const [busy, setBusy] = useState(false);
   const [stt, setStt] = useState<SttStatus | null>(null);
   const [refining, setRefining] = useState(false);
+  const [llmProvider, setLlmProvider] = useState("groq");
+  const [llmModel, setLlmModel] = useState("openai/gpt-oss-120b");
   const [sttEngine, setSttEngine] = useState("local");
   const [sttLanguage, setSttLanguage] = useState<SttLanguage>("en");
   const [autoDetectLanguage, setAutoDetectLanguage] = useState(false);
@@ -119,6 +136,15 @@ export default function Overlay() {
   const [pinTip, setPinTip] = useState<string | null>(null);
   const [pinTipAlign, setPinTipAlign] = useState<"left" | "right">("left");
   const [wingCopied, setWingCopied] = useState(false);
+
+  // Ask tab (manual prompt + attachments).
+  const [overlayView, setOverlayView] = useState<OverlayView>("listen");
+  const [askDraft, setAskDraft] = useState("");
+  const [askSending, setAskSending] = useState(false);
+  const [askMessages, setAskMessages] = useState<AskMessage[]>([]);
+  const [askAttachments, setAskAttachments] = useState<AskAttachment[]>([]);
+  const askFileRef = useRef<HTMLInputElement | null>(null);
+  const askBodyRef = useRef<HTMLDivElement | null>(null);
   const wingTimer = useRef<number | undefined>(undefined);
   const wingCopiedTimer = useRef<number | undefined>(undefined);
   const wingPhaseRef = useRef<WingPhase>("closed");
@@ -450,6 +476,9 @@ export default function Overlay() {
         setClickThrough(s.settings.click_through);
         setMode(s.settings.overlay_mode || "interview");
         setOvSize(s.settings.overlay_size || "m");
+        setOverlayView(s.settings.overlay_default_view === "ask" ? "ask" : "listen");
+        setLlmProvider(s.settings.llm_provider || "groq");
+        setLlmModel(s.settings.llm_model || "");
         setAudioSource(s.settings.audio_source === "mic" || s.settings.audio_source === "system"
           ? s.settings.audio_source
           : "both");
@@ -502,6 +531,8 @@ export default function Overlay() {
           setHasGroqKey(!!s.settings.has_groq_key);
           setSttLanguage(lang);
           setAutoDetectLanguage(!!s.settings.auto_detect_language);
+          setLlmProvider(s.settings.llm_provider || "groq");
+          setLlmModel(s.settings.llm_model || "");
           if (s.settings.stt_engine === "local") {
             setSttLocalModel(s.settings.local_model
               || (lang === "fr" ? s.settings.local_model_fr : s.settings.local_model_en)
@@ -1254,6 +1285,129 @@ export default function Overlay() {
     return () => ro.disconnect();
   }, [transcript, viewEntryId, peekOpen, panelPinned]);
   const liveClass = listening ? (paused ? "is-paused" : "is-live") : "";
+  useEffect(() => {
+    if (overlayView !== "ask") return;
+    const el = askBodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [overlayView, askMessages, askSending]);
+
+  const addAskFiles = async (files: FileList | File[]) => {
+    const list = Array.from(files || []);
+    if (list.length === 0) return;
+    const remaining = Math.max(0, 4 - askAttachments.length);
+    const picked = list.slice(0, remaining);
+    if (picked.length < list.length) {
+      flashToast("You can attach up to 4 files.", true);
+    }
+    const next: AskAttachment[] = [];
+    for (const file of picked) {
+      try {
+        const data_base64 = await fileToBase64(file);
+        const mime = file.type || "application/octet-stream";
+        const lower = file.name.toLowerCase();
+        const kind: AskAttachment["kind"] =
+          mime.startsWith("image/") ? "image"
+          : (mime === "application/pdf" || lower.endsWith(".pdf")) ? "pdf"
+          : "text";
+        next.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || "attachment",
+          kind,
+          mime,
+          data_base64,
+          size_bytes: file.size || 0,
+        });
+      } catch (e) {
+        flashToast(`Could not attach ${file.name}: ${String(e)}`, true);
+      }
+    }
+    if (next.length > 0) {
+      setAskAttachments((prev) => [...prev, ...next].slice(0, 4));
+    }
+  };
+
+  const removeAskAttachment = (id: string) => {
+    setAskAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const captureAskScreen = async () => {
+    try {
+      const shot = await api.captureScreen();
+      const att: AskAttachment = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name: shot.name || "screenshot.png",
+        kind: "image",
+        mime: shot.mime || "image/png",
+        data_base64: shot.data_base64,
+        size_bytes: Math.floor((shot.data_base64.length * 3) / 4),
+      };
+      setAskAttachments((prev) => [...prev, att].slice(0, 4));
+      flashToast("Screenshot attached.");
+    } catch (e) {
+      flashToast(`Screenshot failed: ${String(e)}`, true);
+    }
+  };
+
+  const sendAsk = async () => {
+    const question = askDraft.trim();
+    if ((!question && askAttachments.length === 0) || askSending) return;
+
+    const attachments = askAttachments.slice();
+    const userMsg: AskMessage = {
+      id: `${Date.now()}-user`,
+      role: "user",
+      text: question || (attachments.length ? `Analyze attached file${attachments.length === 1 ? "" : "s"}` : ""),
+      attachments,
+      created_at: new Date().toISOString(),
+    };
+    setAskMessages((prev) => [...prev, userMsg]);
+    setAskDraft("");
+    setAskAttachments([]);
+    setAskSending(true);
+
+    try {
+      const result = await api.askQuestion(question, attachments.map((a) => ({
+        name: a.name,
+        kind: a.kind,
+        mime: a.mime,
+        data_base64: a.data_base64,
+      })));
+      const assistantMsg: AskMessage = {
+        id: `${Date.now()}-assistant`,
+        role: "assistant",
+        text: result.answer,
+        source: result.source,
+        created_at: new Date().toISOString(),
+      };
+      setAskMessages((prev) => [...prev, assistantMsg]);
+      setEntry({
+        id: `${Date.now()}`,
+        question: result.question,
+        answer: result.answer,
+        source: result.source,
+        created_at: new Date().toISOString(),
+      });
+    } catch (e) {
+      setAskMessages((prev) => [...prev, {
+        id: `${Date.now()}-error`,
+        role: "assistant",
+        text: String(e),
+        created_at: new Date().toISOString(),
+        error: true,
+      }]);
+    } finally {
+      setAskSending(false);
+    }
+  };
+
+  const onAskDraftKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void sendAsk();
+    }
+  };
+
   const head = (
     <div className="overlay-head">
       <span className="overlay-mark" aria-hidden="true"><LokiMark /></span>
@@ -1367,6 +1521,19 @@ export default function Overlay() {
           onMouseDown={onCardMouseDown}>
         {head}
 
+        <div className="overlay-view-tabs" role="tablist" aria-label="Overlay view">
+          <button type="button" role="tab" aria-selected={overlayView === "listen"}
+            className={`mode-pill ${overlayView === "listen" ? "active" : ""}`}
+            onClick={() => setOverlayView("listen")}>
+            <Mic size={13} /> Listen
+          </button>
+          <button type="button" role="tab" aria-selected={overlayView === "ask"}
+            className={`mode-pill ${overlayView === "ask" ? "active" : ""}`}
+            onClick={() => setOverlayView("ask")}>
+            <Sparkles size={13} /> Ask
+          </button>
+        </div>
+
         <div className="mode-row">
           <div className="mode-pills" role="tablist" aria-label="Answer style">
             {visibleModes.map((m) => (
@@ -1417,6 +1584,7 @@ export default function Overlay() {
               })}
             </div>
           )}
+          {overlayView === "listen" && (
           <div className="side-wrap" ref={sideWrapRef} onMouseEnter={openPeek} onMouseLeave={closePeekSoon}>
             <button type="button"
               className={`mode-pill side-trigger ${panelOpen ? "open" : ""} ${panelPinned ? "pinned" : ""}`}
@@ -1432,8 +1600,10 @@ export default function Overlay() {
               {transcript.length > 0 && <span className="side-count">{transcript.length}</span>}
             </button>
           </div>
+          )}
         </div>
 
+        {overlayView === "listen" ? (
         <div className="ov-stage">
         {sttAlert && (
           <div className={`stt-alert ${alertKind}`} role="alert" title={sttAlert}>
@@ -1753,6 +1923,137 @@ export default function Overlay() {
           </div>
         )}
         </div>
+        ) : (
+        <div className="ov-stage ask-stage">
+          <div className="ask-body" ref={askBodyRef}>
+            {askMessages.length === 0 ? (
+              <div className="ask-empty">
+                <div className="ask-empty-mark" aria-hidden="true"><Sparkles size={18} /></div>
+                <div className="ask-empty-title">Ask anything</div>
+                <div className="ask-empty-sub">Ask a question, attach a screenshot or file, and Loki will answer using your profile and session context.</div>
+                <div className="ask-chips">
+                  {[
+                    "What should I say?",
+                    "Summarize the key points",
+                    "Give me a follow-up question",
+                    "Draft a strong answer",
+                  ].map((s) => (
+                    <button key={s} type="button" className="mode-pill" onClick={() => setAskDraft(s)}>{s}</button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="ask-messages">
+                {askMessages.map((m) => (
+                  <div key={m.id} className={`ask-msg ${m.role} ${m.error ? "err" : ""}`}>
+                    <div className="ask-msg-meta">
+                      <span className="ask-msg-role">{m.role === "user" ? "You" : "Loki"}</span>
+                      {m.source && <span className="ask-msg-source">{m.source}</span>}
+                    </div>
+                    {m.attachments && m.attachments.length > 0 && (
+                      <div className="ask-msg-attachments">
+                        {m.attachments.map((a) => (
+                          <span key={a.id} className="ask-attachment-chip">
+                            {a.kind === "image" ? <Camera size={12} /> : <Paperclip size={12} />}
+                            <span className="ask-attachment-name">{a.name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.role === "assistant" && !m.error
+                      ? <Markdown className="overlay-a ask-msg-text">{m.text}</Markdown>
+                      : <div className="ask-msg-text">{m.text}</div>}
+                  </div>
+                ))}
+                {askSending && (
+                  <div className="ask-msg assistant pending">
+                    <div className="ask-msg-meta"><span className="ask-msg-role">Loki</span></div>
+                    <div className="ask-msg-text"><LoaderCircle size={14} className="spin" /> Thinking…</div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {askAttachments.length > 0 && (
+            <div className="ask-attachments" aria-label="Attachments">
+              {askAttachments.map((a) => (
+                <div key={a.id} className="ask-attachment-card">
+                  {a.kind === "image" ? (
+                    <img className="ask-attachment-thumb" src={`data:${a.mime};base64,${a.data_base64}`} alt={a.name} />
+                  ) : (
+                    <div className="ask-attachment-file"><Paperclip size={16} /></div>
+                  )}
+                  <div className="ask-attachment-meta">
+                    <span className="ask-attachment-name" title={a.name}>{a.name}</span>
+                    <span className="ask-attachment-size">{a.size_bytes ? `${Math.max(1, Math.round(a.size_bytes / 1024))} KB` : a.kind.toUpperCase()}</span>
+                  </div>
+                  <button type="button" className="ask-attachment-remove" aria-label={`Remove ${a.name}`} title="Remove"
+                    onClick={() => removeAskAttachment(a.id)}>
+                    <X size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="ask-composer">
+            <textarea
+              className="ask-input"
+              rows={2}
+              placeholder="Ask anything..."
+              value={askDraft}
+              onChange={(e) => setAskDraft(e.target.value)}
+              onKeyDown={onAskDraftKeyDown}
+            />
+            <div className="ask-composer-row">
+              <div className="ask-composer-actions">
+                <input
+                  ref={askFileRef}
+                  type="file"
+                  multiple
+                  accept="image/*,application/pdf,text/*,.txt,.md,.csv,.json"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const files = e.target.files;
+                    if (files) void addAskFiles(files);
+                    e.currentTarget.value = "";
+                  }}
+                />
+                <button type="button" className="transport-btn" title="Attach image, PDF, or text file"
+                  aria-label="Attach file" onClick={() => askFileRef.current?.click()}>
+                  <Paperclip size={15} />
+                  <span>Attach</span>
+                </button>
+                <button type="button" className="transport-btn" title="Capture screen and attach it"
+                  aria-label="Capture screen" onClick={() => void captureAskScreen()}>
+                  <Camera size={15} />
+                  <span>Screenshot</span>
+                </button>
+              </div>
+              <button type="button" className="btn primary sm ask-send"
+                disabled={askSending || (!askDraft.trim() && askAttachments.length === 0)}
+                onClick={() => void sendAsk()}>
+                {askSending ? <LoaderCircle size={14} className="spin" /> : <ArrowUp size={14} />}
+                <span>Send</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overlay-foot ask-foot">
+            <span className="ask-model" title={`${providerLabel(llmProvider)} · ${llmModel || "default"}`}>
+              <span className="ask-model-provider">{providerLabel(llmProvider)}</span>
+              <span className="ask-model-sep" aria-hidden="true">/</span>
+              <span className="ask-model-name">{llmModel || "default"}</span>
+            </span>
+            <span className="ov-state">
+              {askSending ? "Thinking…" : askAttachments.length > 0
+                ? `${askAttachments.length} attachment${askAttachments.length === 1 ? "" : "s"} ready`
+                : "Profile + session context"}
+            </span>
+          </div>
+        </div>
+        )}
       </div>
       </div>
     </div>

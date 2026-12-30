@@ -35,6 +35,36 @@ export interface SessionContextPreview {
   budget_chars: number;
 }
 
+export type OverlayView = "listen" | "ask";
+
+export interface AskAttachment {
+  id: string;
+  name: string;
+  kind: "image" | "pdf" | "text";
+  mime: string;
+  data_base64: string;
+  size_bytes: number;
+  text_preview?: string;
+}
+
+export interface AskMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  attachments?: AskAttachment[];
+  source?: string;
+  created_at: string;
+  error?: boolean;
+}
+
+export interface CapturedImage {
+  name: string;
+  mime: string;
+  data_base64: string;
+  width: number;
+  height: number;
+}
+
 export interface Settings {
   groq_api_key: string;
   gemini_api_key: string;
@@ -51,6 +81,7 @@ export interface Settings {
   fallback_model: string;
   overlay_mode: string; // general | interview | coding | meeting | custom mode id
   overlay_size: string; // s | m | l | xl | full
+  overlay_default_view: OverlayView; // listen | ask
   audio_source: AudioSource; // mic | system | both
   hide_main_from_capture: boolean; // hide dashboard in screenshots / screen share
   hide_overlay_from_capture: boolean; // hide copilot overlay in screenshots / screen share
@@ -269,6 +300,7 @@ export interface OverlaySettingsMsg {
   always_on_top?: boolean;
   mode?: string;
   size?: string;
+  default_view?: OverlayView;
   audio_source?: AudioSource;
 }
 
@@ -332,6 +364,7 @@ export const defaultSettings: Settings = {
   fallback_model: "",
   overlay_mode: "interview",
   overlay_size: "m",
+  overlay_default_view: "listen",
   audio_source: "both",
   hide_main_from_capture: false,
   hide_overlay_from_capture: false,

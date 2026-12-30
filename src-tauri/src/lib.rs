@@ -214,6 +214,9 @@ pub struct SettingsRaw {
     /// Overlay size preset: s | m | l | xl | full.
     #[serde(default = "default_overlay_size")]
     pub overlay_size: String,
+    /// Default overlay workspace view: listen | ask.
+    #[serde(default = "default_overlay_default_view")]
+    pub overlay_default_view: String,
     /// Audio source for listening: mic | system | both.
     #[serde(default = "default_audio_source")]
     pub audio_source: String,
@@ -246,6 +249,9 @@ fn default_overlay_mode() -> String {
 fn default_overlay_size() -> String {
     "m".into()
 }
+fn default_overlay_default_view() -> String {
+    "listen".into()
+}
 fn default_audio_source() -> String {
     "both".into()
 }
@@ -276,6 +282,7 @@ impl Default for SettingsRaw {
             fallback_model: String::new(),
             overlay_mode: default_overlay_mode(),
             overlay_size: default_overlay_size(),
+            overlay_default_view: default_overlay_default_view(),
             audio_source: default_audio_source(),
             hide_main_from_capture: false,
             hide_overlay_from_capture: false,
@@ -328,6 +335,7 @@ pub struct SettingsPublic {
     pub fallback_model: String,
     pub overlay_mode: String,
     pub overlay_size: String,
+    pub overlay_default_view: String,
     pub audio_source: String,
     pub hide_main_from_capture: bool,
     pub hide_overlay_from_capture: bool,
@@ -387,6 +395,7 @@ fn to_public(s: &SettingsRaw) -> SettingsPublic {
         fallback_model: s.fallback_model.clone(),
         overlay_mode: s.overlay_mode.clone(),
         overlay_size: s.overlay_size.clone(),
+        overlay_default_view: s.overlay_default_view.clone(),
         audio_source: s.audio_source.clone(),
         hide_main_from_capture: s.hide_main_from_capture,
         hide_overlay_from_capture: s.hide_overlay_from_capture,
@@ -1834,11 +1843,17 @@ fn provider_key<'a>(s: &'a SettingsRaw, provider: &str) -> &'a str {
     }
 }
 
-fn call_provider(provider: &str, key: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
+#[derive(Debug, Clone)]
+struct ImagePart {
+    mime: String,
+    data_base64: String,
+}
+
+fn call_provider(provider: &str, key: &str, model: &str, system: &str, user: &str, images: &[ImagePart]) -> Result<String, String> {
     match provider {
-        "openrouter" => call_openrouter_chat(key, model, system, user),
-        "gemini" => call_gemini(key, model, system, user),
-        _ => call_groq_chat(key, model, system, user),
+        "openrouter" => call_openrouter_chat(key, model, system, user, images),
+        "gemini" => call_gemini(key, model, system, user, images),
+        _ => call_groq_chat(key, model, system, user, images),
     }
 }
 
@@ -1851,13 +1866,26 @@ fn provider_display(provider: &str) -> &'static str {
     }
 }
 
-fn call_groq_chat(key: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
+fn call_groq_chat(key: &str, model: &str, system: &str, user: &str, images: &[ImagePart]) -> Result<String, String> {
     let client = http_client()?;
+    let user_content = if images.is_empty() {
+        serde_json::json!(user)
+    } else {
+        let mut parts = vec![serde_json::json!({"type":"text","text": user})];
+        for img in images {
+            let data_url = format!("data:{};base64,{}", img.mime, img.data_base64);
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": data_url }
+            }));
+        }
+        serde_json::json!(parts)
+    };
     let mut body = serde_json::json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": user},
+            {"role": "user", "content": user_content},
         ],
         "temperature": 0.45,
         // Reasoning models (gpt-oss) spend part of max_tokens on hidden
@@ -1889,8 +1917,21 @@ fn call_groq_chat(key: &str, model: &str, system: &str, user: &str) -> Result<St
         .ok_or_else(|| "Groq returned an empty answer".to_string())
 }
 
-fn call_openrouter_chat(key: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
+fn call_openrouter_chat(key: &str, model: &str, system: &str, user: &str, images: &[ImagePart]) -> Result<String, String> {
     let client = http_client()?;
+    let user_content = if images.is_empty() {
+        serde_json::json!(user)
+    } else {
+        let mut parts = vec![serde_json::json!({"type":"text","text": user})];
+        for img in images {
+            let data_url = format!("data:{};base64,{}", img.mime, img.data_base64);
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": data_url }
+            }));
+        }
+        serde_json::json!(parts)
+    };
     let resp = client
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(key)
@@ -1900,10 +1941,10 @@ fn call_openrouter_chat(key: &str, model: &str, system: &str, user: &str) -> Res
             "model": model,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "user", "content": user_content},
             ],
             "temperature": 0.45,
-            "max_tokens": 400,
+            "max_tokens": 700,
         }))
         .send()
         .map_err(|e| format!("OpenRouter unreachable: {e}"))?;
@@ -1920,18 +1961,27 @@ fn call_openrouter_chat(key: &str, model: &str, system: &str, user: &str) -> Res
         .ok_or_else(|| "OpenRouter returned an empty answer".to_string())
 }
 
-fn call_gemini(key: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
+fn call_gemini(key: &str, model: &str, system: &str, user: &str, images: &[ImagePart]) -> Result<String, String> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={}",
         key.trim()
     );
     let prompt = format!("{system}\n\nQuestion: {user}");
+    let mut parts: Vec<serde_json::Value> = vec![serde_json::json!({"text": prompt})];
+    for img in images {
+        parts.push(serde_json::json!({
+            "inline_data": {
+                "mime_type": img.mime,
+                "data": img.data_base64
+            }
+        }));
+    }
     let client = http_client()?;
     let resp = client
         .post(url)
         .json(&serde_json::json!({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.45, "maxOutputTokens": 400},
+            "contents": [{"parts": parts}],
+            "generationConfig": {"temperature": 0.45, "maxOutputTokens": 700},
         }))
         .send()
         .map_err(|e| format!("Gemini unreachable: {e}"))?;
@@ -1941,11 +1991,20 @@ fn call_gemini(key: &str, model: &str, system: &str, user: &str) -> Result<Strin
         return Err(format!("Gemini {status}: {}", truncate(&body, 240)));
     }
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    v["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Gemini returned an empty answer".to_string())
+    // Gemini can return multiple parts; concatenate text parts.
+    if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+        let text = parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    Err("Gemini returned an empty answer".to_string())
 }
 
 fn context_options(s: &SettingsRaw) -> context::ContextOptions {
@@ -1958,6 +2017,16 @@ fn context_options(s: &SettingsRaw) -> context::ContextOptions {
 }
 
 fn answer_question(data: &Data, question: &str, before_seq: Option<u64>) -> (String, String) {
+    answer_question_with_input(data, question, before_seq, None, &[])
+}
+
+fn answer_question_with_input(
+    data: &Data,
+    question: &str,
+    before_seq: Option<u64>,
+    attachment_text: Option<&str>,
+    images: &[ImagePart],
+) -> (String, String) {
     let s = &data.settings;
     let bundle = context::build_context(&data.session_turns, before_seq, &context_options(s));
     let mut system = build_system_prompt_with_modes(&data.profile, &s.overlay_mode, &data.modes);
@@ -1965,7 +2034,23 @@ fn answer_question(data: &Data, question: &str, before_seq: Option<u64>) -> (Str
         system.push_str("\n\n");
         system.push_str(context::CONTEXT_PROMPT_RULES);
     }
-    let user_message = context::build_user_message(&bundle.text, question, "CURRENT QUESTION");
+    if attachment_text.is_some() || !images.is_empty() {
+        system.push_str(
+            "\n\nATTACHMENTS:\nThe user attached files/screenshots. Use them as context when relevant. \
+If an image is attached, answer based on what you can see. If attached text/PDF content is provided, \
+use it as source material. Do not invent details that are not visible or provided.",
+        );
+    }
+
+    let mut user_message = context::build_user_message(&bundle.text, question, "CURRENT QUESTION");
+    if let Some(extra) = attachment_text {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            user_message.push_str("\n\nATTACHED CONTENT:\n");
+            user_message.push_str(extra);
+        }
+    }
+
     let mut errors: Vec<String> = Vec::new();
     let mut tried_any = false;
     let selected = if LLM_PROVIDERS.contains(&s.llm_provider.as_str()) {
@@ -1990,14 +2075,26 @@ fn answer_question(data: &Data, question: &str, before_seq: Option<u64>) -> (Str
         } else {
             catalog_model_or_default(&s.fallback_model, provider)
         };
-        match call_provider(provider, key, &model, &system, &user_message) {
+        match call_provider(provider, key, &model, &system, &user_message, images) {
             Ok(a) => return (a, format!("{} · {}", provider_display(provider), model)),
             Err(e) => errors.push(e),
         }
     }
 
     let draft = template_answer(&data.profile, question);
-    if selected == "local" {
+    if !images.is_empty() {
+        if tried_any {
+            (
+                format!("I couldn't analyze the attached image(s) with the selected AI provider ({}). Try another model/provider, or ask without the image.", errors.join(" | ")),
+                "Local draft (image unavailable)".into(),
+            )
+        } else {
+            (
+                "An image was attached, but no AI provider is connected. Connect Groq/OpenRouter/Gemini in Settings to use Ask with screenshots/images.".into(),
+                "Local draft · no AI key connected".into(),
+            )
+        }
+    } else if selected == "local" {
         (draft, "Local draft engine".into())
     } else if tried_any {
         eprintln!("[loki] all providers failed, local draft used: {}", errors.join(" | "));
@@ -2045,7 +2142,7 @@ fn generate_pinned_answer_blocking(
         } else {
             catalog_model_or_default(&s.fallback_model, provider)
         };
-        match call_provider(provider, key, &model, &system, &user_message) {
+        match call_provider(provider, key, &model, &system, &user_message, &[]) {
             Ok(answer) => {
                 return Ok(pinned::PinnedAnswerDraft {
                     answer,
@@ -4910,6 +5007,9 @@ fn save_settings(app: AppHandle, state: State<'_, Shared>, settings: SettingsPub
         if ["s", "m", "l", "xl", "full"].contains(&settings.overlay_size.as_str()) {
             s.overlay_size = settings.overlay_size;
         }
+        if ["listen", "ask"].contains(&settings.overlay_default_view.as_str()) {
+            s.overlay_default_view = settings.overlay_default_view;
+        }
         if ["mic", "system", "both"].contains(&settings.audio_source.as_str()) {
             s.audio_source = settings.audio_source;
         }
@@ -5073,6 +5173,7 @@ async fn test_provider(
             &model_call,
             "You are verifying an API connection. Answer very briefly.",
             "Reply with exactly: OK",
+            &[],
         )
     })
     .await
@@ -5136,6 +5237,239 @@ fn import_resume(data_base64: String, filename: String) -> Result<String, String
     }
     // Cap stored resume context at ~100k chars to keep prompts fast.
     Ok(trimmed.chars().take(100_000).collect())
+}
+
+#[derive(Serialize)]
+struct CapturedImage {
+    name: String,
+    mime: String,
+    data_base64: String,
+    width: u32,
+    height: u32,
+}
+
+#[tauri::command]
+fn capture_screen(app: AppHandle, _state: State<'_, Shared>) -> Result<CapturedImage, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let overlay = overlay_window(&app);
+    let was_visible = overlay
+        .as_ref()
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if was_visible {
+        if let Some(win) = overlay.as_ref() {
+            let _ = win.hide();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let filename = format!("loki-screen-{ts}.png");
+    let temp_path = std::env::temp_dir().join(&filename);
+    let path_str = temp_path.to_string_lossy().to_string();
+
+    // Windows-only screen capture via .NET (no extra crate dependency).
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+         $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \
+         $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; \
+         $g=[System.Drawing.Graphics]::FromImage($bmp); \
+         $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); \
+         $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); \
+         $g.Dispose(); $bmp.Dispose(); \
+         Write-Output ($b.Width.ToString() + 'x' + $b.Height.ToString())",
+        path_str.replace("'", "''")
+    );
+
+    let output = {
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        #[cfg(target_os = "windows")]
+        cmd.no_window();
+        cmd.output()
+    };
+
+    // Restore overlay first (best effort)
+    if was_visible {
+        if let Some(win) = overlay.as_ref() {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+
+    let output = output.map_err(|e| format!("Screen capture failed to start: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("Screen capture failed: {}", if msg.is_empty() { "unknown error".into() } else { msg }));
+    }
+
+    let dims = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let (width, height) = dims
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .unwrap_or((0, 0));
+
+    let bytes = std::fs::read(&temp_path).map_err(|e| format!("Screen capture file missing: {e}"))?;
+    let _ = std::fs::remove_file(&temp_path);
+    if bytes.is_empty() {
+        return Err("Screen capture produced an empty image.".into());
+    }
+
+    Ok(CapturedImage {
+        name: filename,
+        mime: "image/png".to_string(),
+        data_base64: BASE64.encode(bytes),
+        width,
+        height,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AskAttachmentInput {
+    name: String,
+    kind: String,   // "image" | "pdf" | "text"
+    mime: String,
+    data_base64: String,
+}
+
+fn decode_base64_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    BASE64
+        .decode(raw.trim())
+        .map_err(|e| format!("Could not decode attachment: {e}"))
+}
+
+fn extract_attachment_text(att: &AskAttachmentInput, bytes: &[u8]) -> Result<String, String> {
+    let name = att.name.to_lowercase();
+    let mime = att.mime.to_lowercase();
+    let is_pdf = att.kind == "pdf" || mime == "application/pdf" || name.ends_with(".pdf");
+    if is_pdf {
+        let text = pdf_extract::extract_text_from_mem(bytes)
+            .map_err(|e| format!("Could not read PDF '{}': {e}", att.name))?;
+        return Ok(text.trim().to_string());
+    }
+    // Treat as text (txt/md/json/csv/etc.)
+    let text = String::from_utf8_lossy(bytes).to_string();
+    Ok(text.trim().to_string())
+}
+
+#[tauri::command]
+async fn ask_question(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    question: String,
+    attachments: Option<Vec<AskAttachmentInput>>,
+) -> Result<AnswerResult, String> {
+    let q = question.trim().to_string();
+    let attachments = attachments.unwrap_or_default();
+    if q.is_empty() && attachments.is_empty() {
+        return Err("Type a question or attach something first.".into());
+    }
+
+    if attachments.len() > 4 {
+        return Err("You can attach up to 4 files at a time.".into());
+    }
+
+    let mut images: Vec<ImagePart> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut attachment_labels: Vec<String> = Vec::new();
+
+    for att in &attachments {
+        let bytes = decode_base64_bytes(&att.data_base64)?;
+        if bytes.is_empty() {
+            continue;
+        }
+        // basic size guard (8 MB per attachment)
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(format!("'{}' is too large (max 8 MB).", att.name));
+        }
+        attachment_labels.push(att.name.clone());
+
+        let is_image = att.kind == "image" || att.mime.to_lowercase().starts_with("image/");
+        if is_image {
+            let mime = if att.mime.trim().is_empty() { "image/png".to_string() } else { att.mime.clone() };
+            images.push(ImagePart { mime, data_base64: att.data_base64.trim().to_string() });
+        } else {
+            let extracted = extract_attachment_text(att, &bytes)?;
+            if !extracted.is_empty() {
+                // Cap each attachment's text to avoid giant prompts.
+                let mut clipped = extracted.chars().take(12000).collect::<String>();
+                if extracted.chars().count() > 12000 {
+                    clipped.push_str("\n\n[Attachment truncated for length]");
+                }
+                text_parts.push(format!("--- {} ---\n{}", att.name, clipped));
+            } else {
+                text_parts.push(format!("--- {} ---\n(No readable text extracted)", att.name));
+            }
+        }
+    }
+
+    let attachment_text = if text_parts.is_empty() { None } else { Some(text_parts.join("\n\n")) };
+    let display_question = if q.is_empty() {
+        if attachment_labels.is_empty() {
+            "Attached content".to_string()
+        } else {
+            format!("Please analyze the attached file(s): {}", attachment_labels.join(", "))
+        }
+    } else {
+        q.clone()
+    };
+
+    let inner = state.0.clone();
+    let inner2 = inner.clone();
+    let app2 = app.clone();
+    let question_for_store = if attachment_labels.is_empty() {
+        display_question.clone()
+    } else {
+        format!("{} [attachments: {}]", display_question, attachment_labels.join(", "))
+    };
+
+    let entry = tauri::async_runtime::spawn_blocking(move || {
+        let q_store = question_for_store.trim().to_string();
+        if q_store.is_empty() {
+            return Err("Question is empty.".into());
+        }
+        let (seq, epoch, snapshot) = {
+            let mut data = inner.data.lock().map_err(|e| e.to_string())?;
+            let (seq, epoch) = record_session_turn(&mut data, context::KIND_TYPED, &q_store, true);
+            (seq, epoch, data.clone())
+        };
+        let (answer, source) = answer_question_with_input(&snapshot, &display_question, Some(seq), attachment_text.as_deref(), &images);
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let entry = QaEntry {
+            id: format!("{millis}-{}", q_store.len()),
+            question: q_store,
+            answer: answer.clone(),
+            source: source.clone(),
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        };
+        {
+            let mut data = inner.data.lock().map_err(|e| e.to_string())?;
+            let _ = attach_turn_answer(&mut data, seq, epoch, &answer, &source);
+            data.history.insert(0, entry.clone());
+            data.history.truncate(200);
+            persist(&app2, &data);
+        }
+        Ok::<QaEntry, String>(entry)
+    })
+    .await
+    .map_err(|e| format!("Ask task failed: {e}"))??;
+
+    reapply_click_through_after_answer(&app, &inner2);
+    let _ = app.emit("copilot-answer", entry.clone());
+    Ok(AnswerResult {
+        answer: entry.answer,
+        source: entry.source,
+        question: entry.question,
+    })
 }
 
 #[tauri::command]
@@ -5775,6 +6109,7 @@ fn overlay_settings_payload(data: &Data) -> serde_json::Value {
         "always_on_top": data.settings.always_on_top,
         "mode": data.settings.overlay_mode,
         "size": data.settings.overlay_size,
+        "default_view": data.settings.overlay_default_view,
         "audio_source": data.settings.audio_source,
     })
 }
@@ -7195,6 +7530,8 @@ pub fn run() {
             clear_key,
             import_resume,
             generate_answer,
+            ask_question,
+            capture_screen,
             get_pinned_questions,
             save_pinned_question,
             delete_pinned_question,

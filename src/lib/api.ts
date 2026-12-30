@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AnswerResult, AppState, AudioSource, Mode, ModelStatus, OverlayLayout, PinnedAnswerDraft, PinnedQuestion, Profile, ProviderTestResult, QaEntry, SessionContextPreview, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
+import type { AnswerResult, AppState, AudioSource, CapturedImage, Mode, ModelStatus, OverlayLayout, PinnedAnswerDraft, PinnedQuestion, Profile, ProviderTestResult, QaEntry, SessionContextPreview, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
 
 export const api = {
   loadState: () => invoke<AppState>("load_state"),
@@ -10,6 +10,9 @@ export const api = {
     invoke<string>("import_resume", { dataBase64, filename }),
   generateAnswer: (question: string) =>
     invoke<AnswerResult>("generate_answer", { question }),
+  askQuestion: (question: string, attachments: Array<{ name: string; kind: string; mime: string; data_base64: string }>) =>
+    invoke<AnswerResult>("ask_question", { question, attachments }),
+  captureScreen: () => invoke<CapturedImage>("capture_screen"),
   getPinnedQuestions: () => invoke<PinnedQuestion[]>("get_pinned_questions"),
   savePinnedQuestion: (question: PinnedQuestion) =>
     invoke<PinnedQuestion[]>("save_pinned_question", { question }),

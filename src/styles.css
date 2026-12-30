@@ -3629,6 +3629,324 @@ input[type="range"]:focus-visible { outline: 2px solid var(--emerald-500); outli
   min-height: 0;
 }
 
+/* Listen / Ask view tabs */
+.overlay-view-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 8px 12px 0;
+}
+.overlay-view-tabs .mode-pill {
+  min-height: 28px;
+  padding: 0 12px;
+}
+
+/* Ask view */
+.ask-stage {
+  min-height: 0;
+}
+.ask-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ask-empty {
+  margin: auto;
+  max-width: 320px;
+  padding: 18px 8px 10px;
+  text-align: center;
+  color: var(--ink-secondary);
+}
+.ask-empty-mark {
+  width: 34px;
+  height: 34px;
+  margin: 0 auto 10px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--gold-hairline);
+  background: rgba(16, 185, 129, 0.12);
+  color: var(--gold-400);
+}
+.ask-empty-title {
+  color: var(--ink-primary);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.ask-empty-sub {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+.ask-chips {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.ask-chips .mode-pill {
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.ask-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ask-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.ask-msg.user {
+  align-self: flex-end;
+  max-width: min(92%, 560px);
+  padding: 9px 11px;
+  border-radius: 14px 14px 4px 14px;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  background: rgba(16, 185, 129, 0.12);
+}
+.ask-msg.assistant {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 0;
+}
+.ask-msg.assistant.err .ask-msg-text {
+  color: #ffb56b;
+}
+.ask-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ask-msg-role {
+  color: var(--gold-400);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.ask-msg.user .ask-msg-role {
+  color: var(--emerald-bright);
+}
+.ask-msg-source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-muted);
+  font-size: 10px;
+}
+.ask-msg-text {
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ask-msg-text.overlay-a {
+  white-space: normal;
+  font-size: 14px;
+}
+.ask-msg.pending .ask-msg-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-secondary);
+}
+.ask-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ask-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-card);
+  background: rgba(7, 10, 9, 0.35);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+}
+.ask-attachment-chip .ask-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ask-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 12px 10px;
+  flex: none;
+}
+.ask-attachment-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(220px, 100%);
+  min-width: 0;
+  padding: 6px 28px 6px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background: rgba(7, 10, 9, 0.42);
+}
+.ask-attachment-thumb,
+.ask-attachment-file {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 7px;
+  border: 1px solid var(--gold-hairline);
+  background: rgba(11, 15, 14, 0.8);
+  object-fit: cover;
+}
+.ask-attachment-file {
+  display: grid;
+  place-items: center;
+  color: var(--ink-secondary);
+}
+.ask-attachment-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ask-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.ask-attachment-size {
+  color: var(--ink-muted);
+  font-size: 10px;
+}
+.ask-attachment-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+}
+.ask-attachment-remove:hover {
+  background: rgba(217, 70, 98, 0.16);
+  border-color: rgba(217, 70, 98, 0.35);
+  color: #ffb56b;
+}
+
+.ask-composer {
+  flex: none;
+  padding: 10px 12px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(7, 10, 9, 0.18);
+}
+.ask-input {
+  width: 100%;
+  min-height: 54px;
+  max-height: 140px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-card);
+  background: rgba(7, 10, 9, 0.52);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.ask-input::placeholder { color: var(--ink-muted); }
+.ask-input:focus {
+  border-color: var(--gold-mid);
+  box-shadow: 0 0 0 3px rgba(212, 175, 55, 0.08);
+}
+.ask-composer-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ask-composer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ask-composer-actions .transport-btn {
+  min-height: 30px;
+  padding: 0 10px;
+}
+.ask-send {
+  flex: none;
+  min-height: 32px;
+  padding: 0 12px;
+}
+.ask-send svg { flex: none; }
+
+.ask-foot { gap: 10px; }
+.ask-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 62%;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.2;
+}
+.ask-model-provider {
+  flex: none;
+  color: var(--gold-400);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.ask-model-sep {
+  flex: none;
+  color: rgba(212, 175, 55, 0.35);
+}
+.ask-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.01em;
+}
+
 .transcript-panel {
   position: absolute;
   top: 0;
