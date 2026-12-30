@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AnswerResult, AppState, AudioSource, Mode, ModelStatus, Profile, ProviderTestResult, QaEntry, SessionContextPreview, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
+import type { AnswerResult, AppState, AudioSource, Mode, ModelStatus, OverlayLayout, PinnedAnswerDraft, PinnedQuestion, Profile, ProviderTestResult, QaEntry, SessionContextPreview, Settings, Shortcuts, SttStatus, TranscriptEntry } from "./types";
 
 export const api = {
   loadState: () => invoke<AppState>("load_state"),
@@ -10,6 +10,24 @@ export const api = {
     invoke<string>("import_resume", { dataBase64, filename }),
   generateAnswer: (question: string) =>
     invoke<AnswerResult>("generate_answer", { question }),
+  getPinnedQuestions: () => invoke<PinnedQuestion[]>("get_pinned_questions"),
+  savePinnedQuestion: (question: PinnedQuestion) =>
+    invoke<PinnedQuestion[]>("save_pinned_question", { question }),
+  deletePinnedQuestion: (id: string) =>
+    invoke<PinnedQuestion[]>("delete_pinned_question", { id }),
+  reorderPinnedQuestions: (ids: string[]) =>
+    invoke<PinnedQuestion[]>("reorder_pinned_questions", { ids }),
+  generatePinnedAnswer: (question: string) =>
+    invoke<PinnedAnswerDraft>("generate_pinned_answer", { question }),
+  setOverlayWing: (open: boolean) =>
+    invoke<OverlayLayout>("set_overlay_wing", { open }),
+  setOverlayRightPanel: (open: boolean) =>
+    invoke<OverlayLayout>("set_overlay_right_panel", { open }),
+  setOverlayCollapsed: (collapsed: boolean) =>
+    invoke<OverlayLayout>("set_overlay_collapsed", { collapsed }),
+  getOverlayLayout: () => invoke<OverlayLayout>("get_overlay_layout"),
+  syncOverlayLayout: () => invoke<OverlayLayout>("sync_overlay_layout"),
+  hideOverlay: () => invoke<void>("hide_overlay"),
   startListening: (source: string) => invoke<void>("start_listening", { source }),
   stopListening: () => invoke<void>("stop_listening"),
   togglePause: () => invoke<boolean>("toggle_pause"),

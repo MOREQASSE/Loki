@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  AlertTriangle, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronUp, Copy, Languages, LoaderCircle,
+  AlertTriangle, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronUp, Copy, Languages, LoaderCircle,
   Mic, Minus, PanelRight, Pause, Play, RefreshCw, ScrollText, Sparkles, Square, Trash2, X,
 } from "lucide-react";
 import { api, formatTime } from "./lib/api";
 import LokiMark from "./components/LokiMark";
 import Markdown from "./components/Markdown";
 import ModelTag, { type ModelTagIconName } from "./components/ModelTag";
+import PinnedIcon from "./components/PinnedIcon";
 import Waveform from "./components/Waveform";
 import { ModeIcon } from "./components/ModeIcon";
 import { SourceGlyph } from "./components/SourceGlyph";
@@ -18,22 +20,25 @@ import {
   modelOption, normalizeSttLanguage, sttLanguageLabel, sttLanguageShort,
 } from "./lib/logic";
 import {
-  DEFAULT_MODES, DEFAULT_SHORTCUTS,
-  type AppState, type AudioSource, type LanguageChangedMsg, type Mode, type OverlaySettingsMsg,
-  type QaEntry, type Settings, type Shortcuts, type SttAvailabilityMsg, type SttLanguage,
-  type SttStatus, type TranscriptEntry, type TranscriptLineMsg,
+  DEFAULT_MODES, DEFAULT_SHORTCUTS, defaultOverlayLayout,
+  type AppState, type AudioSource, type LanguageChangedMsg, type Mode, type OverlayLayout,
+  type OverlaySettingsMsg, type PinnedQuestion, type PinnedQuestionsMsg, type QaEntry, type Settings,
+  type Shortcuts, type SttAvailabilityMsg, type SttLanguage, type SttStatus, type TranscriptEntry,
+  type TranscriptLineMsg,
 } from "./lib/types";
 
-const SIZES: Record<string, { width: number; height: number }> = {
-  s: { width: 420, height: 260 },
-  m: { width: 540, height: 330 },
-  l: { width: 640, height: 420 },
-  xl: { width: 720, height: 500 },
-  full: { width: 960, height: 640 },
-};
-const COLLAPSED_SIZE = { width: 280, height: 44 };
 const SIDE_CLOSE_DELAY_MS = 170;
 const MAX_TRANSCRIPT_ENTRIES = 200;
+/** Closing wing content animation length before the native window is restored. */
+const WING_CLOSE_MS = 190;
+
+type WingPhase = "closed" | "opening" | "open" | "closing";
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
 
 /** Single-line truncated transcript snippet for the panel list. */
 function truncateTranscript(text: string, max = 104): string {
@@ -105,6 +110,51 @@ export default function Overlay() {
   const noticeTimer = useRef<number | undefined>(undefined);
   const toastTimer = useRef<number | undefined>(undefined);
 
+  // Pinned Questions wing + unified geometry state.
+  const [pinned, setPinned] = useState<PinnedQuestion[]>([]);
+  const [layout, setLayout] = useState<OverlayLayout>(defaultOverlayLayout);
+  const [wingPhase, setWingPhase] = useState<WingPhase>("closed");
+  const [activePinId, setActivePinId] = useState<string | null>(null);
+  const [trayFocusIndex, setTrayFocusIndex] = useState(0);
+  const [pinTip, setPinTip] = useState<string | null>(null);
+  const [pinTipAlign, setPinTipAlign] = useState<"left" | "right">("left");
+  const [wingCopied, setWingCopied] = useState(false);
+  const wingTimer = useRef<number | undefined>(undefined);
+  const wingCopiedTimer = useRef<number | undefined>(undefined);
+  const wingPhaseRef = useRef<WingPhase>("closed");
+  const layoutRef = useRef<OverlayLayout>(defaultOverlayLayout);
+  const activePinIdRef = useRef<string | null>(null);
+  const pinnedRef = useRef<PinnedQuestion[]>([]);
+  const collapsedRef = useRef(false);
+  const peekOpenRef = useRef(false);
+  const panelPinnedRef = useRef(false);
+  const trayFocusIndexRef = useRef(0);
+  const invokerPinRef = useRef<string | null>(null);
+  const restoreFocusRef = useRef(false);
+  const focusWingOnOpenRef = useRef(false);
+  const pendingCloseRef = useRef(false);
+  const suppressFocusTipRef = useRef(false);
+  const pendingPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastProgrammaticOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const programmaticLayoutPendingRef = useRef(false);
+  const wingCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pinBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const closeWingRef = useRef<() => void>(() => {});
+  const hideRef = useRef<() => void>(() => {});
+  const closePanelRef = useRef<() => void>(() => {});
+  const openSeqRef = useRef(0);
+
+  // Mirror refs so the long-lived keydown / onMoved listeners always read the
+  // latest values without being re-registered.
+  wingPhaseRef.current = wingPhase;
+  layoutRef.current = layout;
+  activePinIdRef.current = activePinId;
+  pinnedRef.current = pinned;
+  collapsedRef.current = collapsed;
+  peekOpenRef.current = peekOpen;
+  panelPinnedRef.current = panelPinned;
+  trayFocusIndexRef.current = trayFocusIndex;
+
   useEffect(() => {
     sttMenuOpenRef.current = sttMenuOpen;
   }, [sttMenuOpen]);
@@ -115,9 +165,237 @@ export default function Overlay() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3600);
   }, []);
 
-  const hide = useCallback(async () => {
-    try { await getCurrentWindow().hide(); } catch (e) { console.warn("[loki] hide failed", e); }
+  /** Apply a geometry snapshot returned by / emitted from the backend controller. */
+  const applyLayout = useCallback((next: OverlayLayout) => {
+    layoutRef.current = next;
+    lastProgrammaticOriginRef.current = { x: next.origin_x, y: next.origin_y };
+    programmaticLayoutPendingRef.current = false;
+    setLayout(next);
+    collapsedRef.current = next.collapsed;
+    setCollapsed(next.collapsed);
+    if (next.preset) setOvSize(next.preset);
   }, []);
+
+  /** End the wing state machine and optionally return focus to its icon. */
+  const finishWingClosed = useCallback((restoreFocus: boolean) => {
+    window.clearTimeout(wingTimer.current);
+    wingTimer.current = undefined;
+    focusWingOnOpenRef.current = false;
+    pendingCloseRef.current = false;
+    if (wingPhaseRef.current !== "closed") {
+      wingPhaseRef.current = "closed";
+      setWingPhase("closed");
+    }
+    if (restoreFocus) {
+      const id = invokerPinRef.current;
+      if (id) {
+        suppressFocusTipRef.current = true;
+        window.requestAnimationFrame(() => {
+          const btn = pinBtnRefs.current[id];
+          if (btn) btn.focus({ preventScroll: true });
+          // Clear on the next tick too so a no-op focus() (already focused)
+          // doesn't leave the suppression flag stuck.
+          window.setTimeout(() => { suppressFocusTipRef.current = false; }, 0);
+        });
+      }
+    }
+  }, []);
+
+  /** Send the latest debounced drag position immediately, if any. */
+  const flushPositionSave = useCallback(async () => {
+    const p = pendingPosRef.current;
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = undefined;
+    pendingPosRef.current = null;
+    if (!p) return;
+    try {
+      await api.saveOverlayPosition(p.x, p.y);
+    } catch { /* best effort */ }
+  }, []);
+
+  /** Reset the transcript peek/pin UI locally (no backend layout call). */
+  const closeRightPanelLocal = useCallback(() => {
+    window.clearTimeout(sideCloseTimer.current);
+    peekOpenRef.current = false;
+    panelPinnedRef.current = false;
+    setPeekOpen(false);
+    setPanelPinned(false);
+    setViewEntryId(null);
+    setDetailLocked(false);
+  }, []);
+
+  const requestRightPanel = useCallback((open: boolean) => {
+    void (async () => {
+      await flushPositionSave();
+      try {
+        programmaticLayoutPendingRef.current = true;
+        const next = await api.setOverlayRightPanel(open);
+        applyLayout(next);
+      } catch (e) {
+        programmaticLayoutPendingRef.current = false;
+        console.warn("[loki] right panel layout failed", e);
+      }
+    })();
+  }, [applyLayout, flushPositionSave]);
+
+  const closeWing = useCallback(() => {
+    const phase = wingPhaseRef.current;
+    if (phase === "closed" || phase === "closing") return;
+    restoreFocusRef.current = true;
+    focusWingOnOpenRef.current = false;
+    pendingCloseRef.current = false;
+    wingPhaseRef.current = "closing";
+    setWingPhase("closing");
+    window.clearTimeout(wingTimer.current);
+    wingTimer.current = window.setTimeout(async () => {
+      wingTimer.current = undefined;
+      if (wingPhaseRef.current !== "closing") return;
+      await flushPositionSave();
+      if (wingPhaseRef.current !== "closing") return;
+      // Any in-flight open response belongs to the state we are leaving.
+      openSeqRef.current += 1;
+      try {
+        programmaticLayoutPendingRef.current = true;
+        const next = await api.setOverlayWing(false);
+        applyLayout(next);
+        if (!next.wing_open) {
+          const restore = restoreFocusRef.current;
+          restoreFocusRef.current = false;
+          finishWingClosed(restore);
+        }
+      } catch (e) {
+        programmaticLayoutPendingRef.current = false;
+        flashToast(String(e), true);
+        const restore = restoreFocusRef.current;
+        restoreFocusRef.current = false;
+        finishWingClosed(restore);
+      }
+    }, prefersReducedMotion() ? 0 : WING_CLOSE_MS);
+  }, [flushPositionSave, applyLayout, finishWingClosed, flashToast]);
+
+  const openWing = useCallback((pinId: string) => {
+    window.clearTimeout(wingTimer.current);
+    wingTimer.current = undefined;
+    window.clearTimeout(wingCopiedTimer.current);
+    setWingCopied(false);
+    invokerPinRef.current = pinId;
+    restoreFocusRef.current = false;
+    pendingCloseRef.current = false;
+    focusWingOnOpenRef.current = true;
+    activePinIdRef.current = pinId;
+    setActivePinId(pinId);
+    wingPhaseRef.current = "opening";
+    setWingPhase("opening");
+    const seq = ++openSeqRef.current;
+    void (async () => {
+      // Flush a just-finished drag so the backend expands from the new card
+      // anchor instead of snapping back to the last saved position.
+      await flushPositionSave();
+      if (seq !== openSeqRef.current) return;
+      const phaseNow = wingPhaseRef.current;
+      if (phaseNow === "closed" || phaseNow === "closing") return;
+      try {
+        programmaticLayoutPendingRef.current = true;
+        const next = await api.setOverlayWing(true);
+        if (seq !== openSeqRef.current) return;
+        applyLayout(next);
+        if (!next.wing_open) {
+          focusWingOnOpenRef.current = false;
+          wingPhaseRef.current = "closed";
+          setWingPhase("closed");
+          flashToast("Could not open the pinned answer.", true);
+          return;
+        }
+        if (pendingCloseRef.current) {
+          pendingCloseRef.current = false;
+          // The user clicked the active icon while the wing was still opening.
+          // Flip to "open" first so closeWing() can run the normal close/restore
+          // animation; the RAF "opening -> open" effect will be cleaned up by the
+          // phase change.
+          wingPhaseRef.current = "open";
+          setWingPhase("open");
+          focusWingOnOpenRef.current = false;
+          closeWing();
+        }
+      } catch (e) {
+        if (seq !== openSeqRef.current) return;
+        programmaticLayoutPendingRef.current = false;
+        focusWingOnOpenRef.current = false;
+        wingPhaseRef.current = "closed";
+        setWingPhase("closed");
+        flashToast(String(e), true);
+      }
+    })();
+  }, [flushPositionSave, applyLayout, flashToast, closeWing]);
+
+  const handlePinClick = useCallback((pinId: string) => {
+    setPinTip(null);
+    const phase = wingPhaseRef.current;
+    if (phase === "closing") {
+      // The native window has not shrunk yet — cancel the pending close.
+      window.clearTimeout(wingTimer.current);
+      wingTimer.current = undefined;
+      restoreFocusRef.current = false;
+      pendingCloseRef.current = false;
+      focusWingOnOpenRef.current = true;
+      if (activePinIdRef.current !== pinId) {
+        activePinIdRef.current = pinId;
+        invokerPinRef.current = pinId;
+        setActivePinId(pinId);
+        setWingCopied(false);
+      }
+      wingPhaseRef.current = "open";
+      setWingPhase("open");
+      return;
+    }
+    if (phase === "opening") {
+      if (activePinIdRef.current !== pinId) {
+        activePinIdRef.current = pinId;
+        invokerPinRef.current = pinId;
+        setActivePinId(pinId);
+        setWingCopied(false);
+        pendingCloseRef.current = false;
+      } else {
+        pendingCloseRef.current = true;
+      }
+      return;
+    }
+    if (phase === "open") {
+      if (activePinIdRef.current === pinId) {
+        closeWing();
+      } else {
+        activePinIdRef.current = pinId;
+        invokerPinRef.current = pinId;
+        setActivePinId(pinId);
+        setWingCopied(false);
+      }
+      return;
+    }
+    openWing(pinId);
+  }, [openWing, closeWing]);
+
+  const hide = useCallback(async () => {
+    setPinTip(null);
+    openSeqRef.current += 1;
+    programmaticLayoutPendingRef.current = false;
+    await flushPositionSave();
+    try {
+      await api.hideOverlay();
+    } catch (e) {
+      console.warn("[loki] hide failed", e);
+      try { await getCurrentWindow().hide(); } catch { /* ignore */ }
+    }
+    // The window is hidden now — reset local overlay UI for the next show.
+    restoreFocusRef.current = false;
+    pendingCloseRef.current = false;
+    finishWingClosed(false);
+    closeRightPanelLocal();
+    layoutRef.current = { ...layoutRef.current, wing_open: false, right_open: false };
+    setLayout(layoutRef.current);
+  }, [flushPositionSave, finishWingClosed, closeRightPanelLocal]);
+
+  closeWingRef.current = closeWing;
+  hideRef.current = hide;
 
   const applyStt = useCallback((st: SttStatus) => {
     setStt(st);
@@ -206,6 +484,15 @@ export default function Overlay() {
     api.getTranscript()
       .then((t) => { if (mounted && Array.isArray(t)) setTranscript(t); })
       .catch(() => undefined);
+    api.getPinnedQuestions()
+      .then((list) => { if (mounted && Array.isArray(list)) setPinned(list); })
+      .catch(() => undefined);
+    // The backend layout controller owns native window size/position. Sync on
+    // boot so saved presets / clamped anchors apply without a fixed React size.
+    programmaticLayoutPendingRef.current = true;
+    api.syncOverlayLayout()
+      .then((next) => { if (mounted) applyLayout(next); })
+      .catch(() => { programmaticLayoutPendingRef.current = false; });
 
     const onFocus = () => {
       void refreshLocalModels();
@@ -250,11 +537,23 @@ export default function Overlay() {
       flashToast(e.payload.message, !!e.payload.error);
     }).then((u) => unsubs.push(u)).catch(() => undefined);
 
+    listen<PinnedQuestionsMsg>("pinned-questions-changed", (e) => {
+      if (Array.isArray(e.payload?.questions)) setPinned(e.payload.questions);
+    }).then((u) => unsubs.push(u)).catch(() => undefined);
+
+    listen<OverlayLayout>("overlay-geometry", (e) => {
+      if (e.payload) applyLayout(e.payload);
+    }).then((u) => unsubs.push(u)).catch(() => undefined);
+
     listen<QaEntry>("copilot-answer", (e) => {
       setEntry(e.payload);
       setPending("");
-      setCollapsed(false);
       setRefining(false);
+      if (collapsedRef.current) {
+        collapsedRef.current = false;
+        setCollapsed(false);
+        void api.setOverlayCollapsed(false).then(applyLayout).catch(() => undefined);
+      }
     }).then((u) => unsubs.push(u)).catch(() => undefined);
 
     listen<TranscriptLineMsg>("copilot-transcript", (e) => {
@@ -357,21 +656,50 @@ export default function Overlay() {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // Tooltips always dismiss first, then STT menu -> pinned wing -> transcript -> hide.
+      setPinTip(null);
       if (sttMenuOpenRef.current) {
         setSttMenuOpen(false);
         sttMenuTriggerRef.current?.focus();
-      } else {
-        void hide();
+        return;
       }
+      if (wingPhaseRef.current !== "closed") {
+        e.preventDefault();
+        closeWingRef.current();
+        return;
+      }
+      if (peekOpenRef.current || panelPinnedRef.current) {
+        e.preventDefault();
+        closePanelRef.current();
+        return;
+      }
+      void hideRef.current();
     };
     window.addEventListener("keydown", onKey);
 
     let unlistenMoved: (() => void) | undefined;
     getCurrentWindow()
       .onMoved(({ payload }) => {
+        const x = Math.round(payload.x);
+        const y = Math.round(payload.y);
+        // Ignore the programmatic move emitted by the layout controller while
+        // its origin matches. Any other move is a user drag.
+        const prog = lastProgrammaticOriginRef.current;
+        if (prog && prog.x === x && prog.y === y) {
+          programmaticLayoutPendingRef.current = false;
+          return;
+        }
+        // While a layout command is in flight, the backend may move the window
+        // to an origin we don't know yet. Don't persist that as a card anchor.
+        if (programmaticLayoutPendingRef.current) return;
+        lastProgrammaticOriginRef.current = null;
+        pendingPosRef.current = { x, y };
         window.clearTimeout(saveTimer.current);
         saveTimer.current = window.setTimeout(() => {
-          void api.saveOverlayPosition(Math.round(payload.x), Math.round(payload.y)).catch(() => undefined);
+          const p = pendingPosRef.current;
+          saveTimer.current = undefined;
+          pendingPosRef.current = null;
+          if (p) void api.saveOverlayPosition(p.x, p.y).catch(() => undefined);
         }, 400);
       })
       .then((u) => { unlistenMoved = u; })
@@ -384,18 +712,131 @@ export default function Overlay() {
       window.clearTimeout(noticeTimer.current);
       window.clearTimeout(toastTimer.current);
       window.clearTimeout(sideCloseTimer.current);
+      window.clearTimeout(saveTimer.current);
+      window.clearTimeout(wingTimer.current);
+      window.clearTimeout(wingCopiedTimer.current);
       unsubs.forEach((u) => u());
       unlistenMoved?.();
     };
-  }, [hide, applyStt, refreshLocalModels, flashToast]);
+  }, [applyStt, refreshLocalModels, flashToast, applyLayout]);
 
-  // Resize the real window when collapsing/expanding or changing size preset.
+  // Keep the wing state machine in sync with geometry coming from the backend
+  // (close completed or external closure).
   useEffect(() => {
-    const size = collapsed ? COLLAPSED_SIZE : (SIZES[ovSize] ?? SIZES.m);
-    getCurrentWindow()
-      .setSize(new LogicalSize(size.width, size.height))
-      .catch((e) => console.warn("[loki] setSize failed", e));
-  }, [collapsed, ovSize]);
+    const phase = wingPhaseRef.current;
+    if (!layout.wing_open && phase !== "closed" && phase !== "opening") {
+      const restore = restoreFocusRef.current;
+      restoreFocusRef.current = false;
+      finishWingClosed(restore);
+    }
+  }, [layout, finishWingClosed]);
+
+  // Fallback: keep collapsed overlay compact even if a running backend binary
+  // doesn't have the new layout command yet.
+  useEffect(() => {
+    if (!collapsed) return;
+    void getCurrentWindow().setSize(new LogicalSize(280, 44)).catch(() => undefined);
+  }, [collapsed]);
+
+  // Once the native window has expanded (or the inward drawer is mounted),
+  // flip opening -> open on the next frame so the CSS enter transition plays.
+  useEffect(() => {
+    if (wingPhase !== "opening" || !layout.wing_open) return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (wingPhaseRef.current === "opening") {
+          wingPhaseRef.current = "open";
+          setWingPhase("open");
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [wingPhase, layout.wing_open]);
+
+  // Focus moves to the wing Close control on initial open; an active icon
+  // pressed during the short opening window closes once the wing is open.
+  useEffect(() => {
+    if (wingPhase !== "open") return;
+    if (pendingCloseRef.current) {
+      pendingCloseRef.current = false;
+      closeWingRef.current();
+      return;
+    }
+    if (focusWingOnOpenRef.current) {
+      focusWingOnOpenRef.current = false;
+      wingCloseBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [wingPhase]);
+
+  // Keep the selected pinned question valid as the list is edited; closing
+  // the wing when the last entry is deleted.
+  useEffect(() => {
+    if (pinned.length === 0) {
+      activePinIdRef.current = null;
+      setActivePinId(null);
+      if (trayFocusIndexRef.current !== 0) {
+        trayFocusIndexRef.current = 0;
+        setTrayFocusIndex(0);
+      }
+      if (wingPhaseRef.current !== "closed") closeWingRef.current();
+      return;
+    }
+    if (!pinned.some((p) => p.id === activePinIdRef.current)) {
+      const idx = Math.min(Math.max(0, trayFocusIndexRef.current), pinned.length - 1);
+      const fallback = pinned[idx] ?? pinned[0];
+      activePinIdRef.current = fallback.id;
+      setActivePinId(fallback.id);
+      if (!pinned.some((p) => p.id === invokerPinRef.current)) {
+        invokerPinRef.current = fallback.id;
+      }
+    }
+    if (trayFocusIndexRef.current > pinned.length - 1) {
+      trayFocusIndexRef.current = pinned.length - 1;
+      setTrayFocusIndex(pinned.length - 1);
+    }
+  }, [pinned]);
+
+  const setCollapsedState = useCallback((next: boolean) => {
+    if (next === collapsedRef.current) return;
+    if (next) {
+      restoreFocusRef.current = false;
+      pendingCloseRef.current = false;
+      setPinTip(null);
+      finishWingClosed(false);
+      closeRightPanelLocal();
+      collapsedRef.current = true;
+      setCollapsed(true);
+      void (async () => {
+        await flushPositionSave();
+        try {
+          programmaticLayoutPendingRef.current = true;
+          const nextLayout = await api.setOverlayCollapsed(true);
+          applyLayout(nextLayout);
+        } catch (e) {
+          programmaticLayoutPendingRef.current = false;
+          collapsedRef.current = false;
+          setCollapsed(false);
+          flashToast(String(e), true);
+        }
+      })();
+    } else {
+      collapsedRef.current = false;
+      setCollapsed(false);
+      programmaticLayoutPendingRef.current = true;
+      api.setOverlayCollapsed(false)
+        .then((nextLayout) => applyLayout(nextLayout))
+        .catch((e) => {
+          programmaticLayoutPendingRef.current = false;
+          collapsedRef.current = true;
+          setCollapsed(true);
+          flashToast(String(e), true);
+        });
+    }
+  }, [finishWingClosed, closeRightPanelLocal, flushPositionSave, applyLayout, flashToast]);
 
   // STT model menu: close on outside click and focus the first option on open.
   useEffect(() => {
@@ -443,10 +884,7 @@ export default function Overlay() {
         setDetailLocked(false);
         return;
       }
-      setPanelPinned(false);
-      setPeekOpen(false);
-      setViewEntryId(null);
-      setDetailLocked(false);
+      closePanelRef.current();
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
@@ -454,6 +892,7 @@ export default function Overlay() {
 
   const openPeek = useCallback(() => {
     window.clearTimeout(sideCloseTimer.current);
+    peekOpenRef.current = true;
     setPeekOpen(true);
   }, []);
 
@@ -463,37 +902,48 @@ export default function Overlay() {
 
   const closePeekSoon = useCallback(() => {
     window.clearTimeout(sideCloseTimer.current);
-    sideCloseTimer.current = window.setTimeout(() => setPeekOpen(false), SIDE_CLOSE_DELAY_MS);
+    sideCloseTimer.current = window.setTimeout(() => {
+      peekOpenRef.current = false;
+      setPeekOpen(false);
+    }, SIDE_CLOSE_DELAY_MS);
   }, []);
 
-  const closePanel = () => {
-    cancelSideClose();
-    setPanelPinned(false);
-    setPeekOpen(false);
-    setViewEntryId(null);
-    setDetailLocked(false);
-  };
+  const closePanel = useCallback(() => {
+    const wasPinned = panelPinnedRef.current;
+    closeRightPanelLocal();
+    if (wasPinned) requestRightPanel(false);
+  }, [closeRightPanelLocal, requestRightPanel]);
+  closePanelRef.current = closePanel;
 
-  const togglePanelPinned = () => {
-    if (panelPinned) closePanel();
-    else {
-      cancelSideClose();
-      setPeekOpen(true);
-      setPanelPinned(true);
+  const togglePanelPinned = useCallback(() => {
+    if (panelPinnedRef.current) {
+      closePanel();
+      return;
     }
-  };
+    cancelSideClose();
+    peekOpenRef.current = true;
+    panelPinnedRef.current = true;
+    setPeekOpen(true);
+    setPanelPinned(true);
+    requestRightPanel(true);
+  }, [cancelSideClose, closePanel, requestRightPanel]);
 
   const previewEntry = (id: string) => {
     if (!detailLocked) setViewEntryId(id);
   };
 
-  const lockEntry = (id: string) => {
+  const lockEntry = useCallback((id: string) => {
     cancelSideClose();
     setViewEntryId(id);
     setDetailLocked(true);
+    peekOpenRef.current = true;
     setPeekOpen(true);
-    setPanelPinned(true);
-  };
+    if (!panelPinnedRef.current) {
+      panelPinnedRef.current = true;
+      setPanelPinned(true);
+      requestRightPanel(true);
+    }
+  }, [cancelSideClose, requestRightPanel]);
 
   const backToList = () => {
     setViewEntryId(null);
@@ -508,11 +958,16 @@ export default function Overlay() {
       .catch(() => api.getTranscript().then(setTranscript).catch(() => undefined));
   };
 
-  const onCardMouseDown = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest("button, a, input, textarea, select")) return;
+  const startDrag = (e: React.MouseEvent, extraSelector = "") => {
+    const target = e.target as HTMLElement;
+    if (target.closest(`button, a, input, textarea, select${extraSelector ? `, ${extraSelector}` : ""}`)) return;
     if (e.button !== 0) return;
     void getCurrentWindow().startDragging().catch((err) => console.warn("[loki] startDragging failed", err));
   };
+
+  const onCardMouseDown = (e: React.MouseEvent) => startDrag(e);
+  const onWingMouseDown = (e: React.MouseEvent) =>
+    startDrag(e, ".pin-answer-scroll, .pin-answer, .pin-question, [data-no-drag]");
 
   const copyAnswer = async () => {
     if (!entry) return;
@@ -523,14 +978,60 @@ export default function Overlay() {
     } catch { /* clipboard unavailable */ }
   };
 
+  const copyWingAnswer = async () => {
+    const active = pinnedRef.current.find((p) => p.id === activePinIdRef.current) ?? pinnedRef.current[0];
+    if (!active) return;
+    try {
+      await navigator.clipboard.writeText(active.answer);
+      setWingCopied(true);
+      window.clearTimeout(wingCopiedTimer.current);
+      wingCopiedTimer.current = window.setTimeout(() => setWingCopied(false), 1800);
+    } catch { /* clipboard unavailable */ }
+  };
+
+  const showPinTip = useCallback((pinId: string) => {
+    const btn = pinBtnRefs.current[pinId];
+    let align: "left" | "right" = "left";
+    if (btn) {
+      const rect = btn.getBoundingClientRect();
+      const maxW = 220;
+      const fitsLeft = rect.left + maxW <= window.innerWidth - 8;
+      const fitsRight = rect.right - maxW >= 8;
+      if (!fitsLeft && fitsRight) align = "right";
+    }
+    setPinTipAlign(align);
+    setPinTip(pinId);
+  }, []);
+
+  const onTrayKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    const list = pinnedRef.current;
+    if (list.length === 0) return;
+    e.preventDefault();
+    const current = Math.min(Math.max(0, trayFocusIndexRef.current), list.length - 1);
+    let next = current;
+    if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = list.length - 1;
+    else if (e.key === "ArrowRight") next = (current + 1) % list.length;
+    else next = (current - 1 + list.length) % list.length;
+    trayFocusIndexRef.current = next;
+    setTrayFocusIndex(next);
+    suppressFocusTipRef.current = false;
+    const btn = pinBtnRefs.current[list[next]?.id ?? ""];
+    btn?.focus({ preventScroll: true });
+  };
+
   const pickMode = (id: string) => {
     if (!modes.some((m) => m.id === id && m.visible)) return;
     setMode(id);
     void persistSettings({ overlay_mode: id });
   };
 
-  const pickSize = (id: string) => {
+  const pickSize = async (id: string) => {
     setOvSize(id);
+    // Persist any unsaved drag first so the layout controller anchors the new
+    // preset at the freshly dropped card position.
+    await flushPositionSave();
     void persistSettings({ overlay_size: id });
   };
 
@@ -724,6 +1225,16 @@ export default function Overlay() {
   // (oldest -> newest), so the panel renders a reversed view.
   const orderedTranscript = [...transcript].reverse();
   const detailEntry = viewEntryId ? transcript.find((t) => t.id === viewEntryId) ?? null : null;
+  const wingMounted = layout.wing_open && wingPhase !== "closed" && !collapsed;
+  const activePin = pinned.find((p) => p.id === activePinId) ?? null;
+  const wingWidthPx = layout.wing_width > 0 ? layout.wing_width : 328;
+  const shellVars: React.CSSProperties = {
+    ["--wing-width" as string]: `${wingWidthPx}px`,
+    ["--wing-alpha" as string]: String(Math.max(0.82, alpha)),
+    ...(layout.right_open && layout.right_width > 0
+      ? { ["--right-panel-width" as string]: `${layout.right_width}px` }
+      : {}),
+  };
 
   // The transcript scrollbar is wider than the global scrollbar for an easier
   // drag/scroll strip, so drop the body's right padding only while it is
@@ -787,6 +1298,54 @@ export default function Overlay() {
     </div>
   );
 
+  const wing = wingMounted && activePin ? (
+    <aside id="pin-wing"
+      className={`pin-wing phase-${wingPhase}`}
+      aria-labelledby="pin-wing-title"
+      onMouseDown={onWingMouseDown}>
+      <div className="pin-wing-inner">
+        <div className="pin-wing-head">
+          <span className="pin-eyebrow">
+            <PinnedIcon name={activePin.icon} size={12} /> PINNED
+          </span>
+          <button ref={wingCloseBtnRef} type="button" className="pin-close"
+            aria-label="Close pinned answer" title="Close pinned answer (Esc)" onClick={closeWing}>
+            <X size={13} aria-hidden="true" />
+            <span>Close</span>
+          </button>
+        </div>
+        <div className="pin-wing-main" key={activePin.id}>
+          <div className="pin-wing-title-row">
+            <span className="pin-wing-icon" aria-hidden="true">
+              <PinnedIcon name={activePin.icon} size={18} />
+            </span>
+            <h3 id="pin-wing-title" className="pin-question">{activePin.question}</h3>
+          </div>
+          <div className="pin-answer" tabIndex={0} role="region"
+            aria-label={`Answer to: ${activePin.question}`}>
+            <Markdown className="pin-answer-md">{activePin.answer}</Markdown>
+          </div>
+        </div>
+        <div className="pin-wing-foot">
+          <button type="button" className={`pin-copy ${wingCopied ? "copied" : ""}`}
+            aria-label={wingCopied ? "Answer copied" : "Copy pinned answer"}
+            onClick={() => void copyWingAnswer()}>
+            {wingCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+            <span>{wingCopied ? "Copied" : "Copy"}</span>
+          </button>
+          <span className="pin-foot-hint" aria-hidden="true">Esc to close</span>
+          <span className="sr-only" role="status" aria-live="polite">{wingCopied ? "Copied" : ""}</span>
+        </div>
+      </div>
+      <div className="pin-seam" aria-hidden="true" />
+      <button type="button" className="pin-clasp" tabIndex={-1}
+        aria-label="Close pinned answer" title="Close pinned answer"
+        onClick={closeWing}>
+        <ChevronLeft size={13} aria-hidden="true" />
+      </button>
+    </aside>
+  ) : null;
+
   if (collapsed) {
     return (
       <div className="overlay-root">
@@ -800,22 +1359,64 @@ export default function Overlay() {
   }
 
   return (
-    <div className="overlay-root">
-      <div className={`overlay-card ${ghost ? "ghost" : ""} ${liveClass} ${sttDown ? "stt-down" : ""}`} data-tauri-drag-region
-        style={{ ["--ov-alpha" as string]: String(alpha) }}
-        onMouseDown={onCardMouseDown}>
+    <div className="overlay-root" style={shellVars}>
+      <div className={`overlay-shell ${wing ? "wing-open" : ""}`}>
+        {wing}
+        <div className={`overlay-card ${ghost ? "ghost" : ""} ${liveClass} ${sttDown ? "stt-down" : ""}`} data-tauri-drag-region
+          style={{ ["--ov-alpha" as string]: String(alpha) }}
+          onMouseDown={onCardMouseDown}>
         {head}
 
-        <div className="mode-row" role="tablist" aria-label="Answer style">
-          {visibleModes.map((m) => (
-            <button key={m.id} type="button" role="tab" aria-selected={activeMode === m.id}
-              className={`mode-pill ${activeMode === m.id ? "active" : ""}`}
-              title={m.prompt}
-              onClick={() => pickMode(m.id)}>
-              <ModeIcon name={m.icon} size={13} /> {m.label}
-            </button>
-          ))}
-          {visibleModes.length === 0 && <span className="mode-none">No modes shown</span>}
+        <div className="mode-row">
+          <div className="mode-pills" role="tablist" aria-label="Answer style">
+            {visibleModes.map((m) => (
+              <button key={m.id} type="button" role="tab" aria-selected={activeMode === m.id}
+                className={`mode-pill ${activeMode === m.id ? "active" : ""}`}
+                title={m.prompt}
+                onClick={() => pickMode(m.id)}>
+                <ModeIcon name={m.icon} size={13} /> {m.label}
+              </button>
+            ))}
+            {visibleModes.length === 0 && <span className="mode-none">No modes shown</span>}
+          </div>
+          {pinned.length > 0 && (
+            <div className="pin-tray" role="toolbar" aria-label="Pinned questions"
+              onKeyDown={onTrayKeyDown} onMouseDown={(e) => e.stopPropagation()}>
+              {pinned.map((pin, index) => {
+                const isActive = activePinId === pin.id && wingMounted;
+                const isTip = pinTip === pin.id;
+                return (
+                  <div className="pin-slot" key={pin.id}>
+                    <button
+                      ref={(el) => { pinBtnRefs.current[pin.id] = el; }}
+                      type="button"
+                      className={`pin-tray-btn ${isActive ? "active" : ""}`}
+                      tabIndex={index === trayFocusIndex ? 0 : -1}
+                      aria-label={`Pinned question: ${pin.question}`}
+                      aria-expanded={isActive}
+                      aria-controls={isActive ? "pin-wing" : undefined}
+                      onClick={() => handlePinClick(pin.id)}
+                      onMouseEnter={() => { if (!suppressFocusTipRef.current) showPinTip(pin.id); }}
+                      onMouseLeave={() => setPinTip((id) => (id === pin.id ? null : id))}
+                      onFocus={() => {
+                        setTrayFocusIndex(index);
+                        if (suppressFocusTipRef.current) suppressFocusTipRef.current = false;
+                        else showPinTip(pin.id);
+                      }}
+                      onBlur={() => setPinTip((id) => (id === pin.id ? null : id))}
+                    >
+                      <PinnedIcon name={pin.icon} size={14} />
+                    </button>
+                    {isTip && (
+                      <span className={`pin-tip ${pinTipAlign === "right" ? "align-right" : ""}`} role="tooltip">
+                        {pin.question}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <div className="side-wrap" ref={sideWrapRef} onMouseEnter={openPeek} onMouseLeave={closePeekSoon}>
             <button type="button"
               className={`mode-pill side-trigger ${panelOpen ? "open" : ""} ${panelPinned ? "pinned" : ""}`}
@@ -1152,6 +1753,7 @@ export default function Overlay() {
           </div>
         )}
         </div>
+      </div>
       </div>
     </div>
   );

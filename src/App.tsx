@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+﻿import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, fileToBase64, formatTime } from "./lib/api";
 import Aurora from "./components/Aurora";
@@ -14,18 +14,21 @@ import {
   llmDefaultModel, llmProvider, modelOption, normalizeSttLanguage, presetForOpacity, profileCompleteness,
   shortcutFromKeyboardEvent, shortcutParts, sttLanguageLabel, sttLanguageShort,
 } from "./lib/logic";
+import { parseResumeText, resumeImportPreview, mergeResumeImport, type ResumeImport } from "./lib/resume";
 import {
-  DEFAULT_MODES, DEFAULT_SHORTCUTS, defaultSettings, emptyProfile,
-  type AudioSource, type LanguageChangedMsg, type Mode, type OverlaySettingsMsg, type Profile,
-  type ProviderTestResult, type QaEntry, type SessionContextPreview, type Settings, type Shortcuts,
-  type SttAvailabilityMsg, type SttLanguage, type SttStatus, type TransparencyPreset,
+  DEFAULT_MODES, DEFAULT_SHORTCUTS, DEFAULT_PINNED_ICON, MAX_PINNED_ANSWER_CHARS, MAX_PINNED_QUESTION_CHARS,
+  MAX_PINNED_QUESTIONS, PINNED_SUGGESTIONS, defaultSettings, emptyProfile,
+  type AudioSource, type LanguageChangedMsg, type Mode, type OverlaySettingsMsg, type PinnedQuestion,
+  type PinnedQuestionsMsg, type Profile, type ProviderTestResult, type QaEntry, type SessionContextPreview,
+  type Settings, type Shortcuts, type SttAvailabilityMsg, type SttLanguage, type SttStatus, type TransparencyPreset,
 } from "./lib/types";
 import {
-  Activity, AlertTriangle, AudioLines, Braces, Check, ChevronDown, ChevronRight, Cloud, Copy, Download, Eye, EyeOff,
-  FileText, History, Keyboard, KeyRound, Languages, LayoutDashboard, LoaderCircle, Mic, Pause, Play, Plus, Power,
-  RotateCcw, Settings as SettingsIcon, ShieldCheck, Sparkles, Square, Trash2, User, WandSparkles, X, type LucideIcon,
+  Activity, AlertTriangle, AudioLines, Braces, Check, ChevronDown, ChevronRight, ChevronUp, Cloud, Copy, Download, Eye,
+  EyeOff, FileText, History, Keyboard, KeyRound, Languages, LayoutDashboard, LoaderCircle, Mic, Pause, Pencil, Play, Plus,
+  Power, RotateCcw, Settings as SettingsIcon, ShieldCheck, Sparkles, Square, Trash2, User, WandSparkles, X, type LucideIcon,
 } from "lucide-react";
 import { MODE_ICONS, ModeIcon } from "./components/ModeIcon";
+import PinnedIcon, { PINNED_ICONS } from "./components/PinnedIcon";
 import { SourceGlyph } from "./components/SourceGlyph";
 
 type Tab = "dashboard" | "live" | "modes" | "shortcuts" | "profile" | "resume" | "settings" | "history";
@@ -184,6 +187,9 @@ export default function App() {
   const [history, setHistory] = useState<QaEntry[]>([]);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [resumeImportDraft, setResumeImportDraft] = useState<ResumeImport | null>(null);
+  const [resumeImportName, setResumeImportName] = useState<string>("");
+  const [resumeImportMode, setResumeImportMode] = useState<"fill-empty" | "replace">("fill-empty");
   const [dirtyProfile, setDirtyProfile] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
   const [apiTest, setApiTest] = useState<ProviderTestResult | null>(null);
@@ -194,6 +200,20 @@ export default function App() {
   const [contextPreview, setContextPreview] = useState<SessionContextPreview | null>(null);
   const [showContextPreview, setShowContextPreview] = useState(false);
   const [confirmClearSession, setConfirmClearSession] = useState(false);
+  // Pinned Questions (profile editor + overlay tray).
+  const [pinnedQuestions, setPinnedQuestions] = useState<PinnedQuestion[]>([]);
+  const [pinDraft, setPinDraft] = useState<PinnedQuestion | null>(null);
+  const [pinGenerating, setPinGenerating] = useState(false);
+  const [pinGenSource, setPinGenSource] = useState("");
+  const [pinGenError, setPinGenError] = useState("");
+  const [pinError, setPinError] = useState("");
+  const [pinSaving, setPinSaving] = useState(false);
+  const [pinOverwriteConfirm, setPinOverwriteConfirm] = useState(false);
+  const [pinDeleteConfirm, setPinDeleteConfirm] = useState<string | null>(null);
+  const [pinReordering, setPinReordering] = useState(false);
+  const pinDraftRef = useRef<PinnedQuestion | null>(null);
+  const pinGenSeqRef = useRef(0);
+  pinDraftRef.current = pinDraft;
 
   const refreshContextPreview = useCallback(async () => {
     try {
@@ -296,7 +316,7 @@ export default function App() {
       try {
         const s = await api.loadState();
         const h = await api.getHistory();
-        const [m, sc] = await Promise.all([api.getModes(), api.getShortcuts()]);
+        const [m, sc, pins] = await Promise.all([api.getModes(), api.getShortcuts(), api.getPinnedQuestions()]);
         setProfile(s.profile);
         setSettings(s.settings);
         const seed = { ...localReadyRef.current, [s.settings.local_model]: !!s.settings.local_model_ready };
@@ -307,6 +327,7 @@ export default function App() {
         setHistory(h);
         setModes(m);
         setShortcuts(sc);
+        setPinnedQuestions(Array.isArray(pins) ? pins : []);
         api.getSttStatus().then(applySttStatus).catch(() => undefined);
         void refreshLocalModels();
         return;
@@ -489,6 +510,9 @@ export default function App() {
     }).then((u: unknown) => unsubs.push(u as () => void)).catch(() => undefined);
     listen<{ shortcuts: Shortcuts }>("shortcuts-changed", (e) => {
       if (e.payload?.shortcuts) setShortcuts({ ...DEFAULT_SHORTCUTS, ...e.payload.shortcuts });
+    }).then((u: unknown) => unsubs.push(u as () => void)).catch(() => undefined);
+    listen<PinnedQuestionsMsg>("pinned-questions-changed", (e) => {
+      if (Array.isArray(e.payload?.questions)) setPinnedQuestions(e.payload.questions);
     }).then((u: unknown) => unsubs.push(u as () => void)).catch(() => undefined);
     listen<{ visible: boolean }>("overlay-toggled", (e) => {
       showToast(e.payload.visible ? "Overlay shown." : "Overlay hidden.");
@@ -1070,8 +1094,37 @@ export default function App() {
       const text = await api.importResume(b64, file.name);
       setProfile((p) => ({ ...p, resume_text: text, resume_name: file.name }));
       setDirtyProfile(true);
+
+      // Parse the extracted resume into profile fields and offer a smart import.
+      const parsed = parseResumeText(text);
+      const preview = resumeImportPreview(parsed);
+      if (preview.length > 0) {
+        setResumeImportDraft(parsed);
+        setResumeImportName(file.name);
+        setResumeImportMode("fill-empty");
+      } else {
+        setResumeImportDraft(null);
+      }
+
       showToast(`Resume imported: ${text.length.toLocaleString()} characters extracted.`);
     } catch (e) { showToast(`Resume import failed: ${String(e)}`, true); }
+  };
+
+  const applyResumeImport = () => {
+    if (!resumeImportDraft) return;
+    setProfile((p) => mergeResumeImport(p, resumeImportDraft, resumeImportMode === "fill-empty"));
+    setDirtyProfile(true);
+    const mode = resumeImportMode;
+    setResumeImportDraft(null);
+    setResumeImportName("");
+    showToast(mode === "fill-empty"
+      ? "Resume details imported into empty profile fields. Review and save when ready."
+      : "Profile fields updated from the resume. Review and save when ready.");
+  };
+
+  const dismissResumeImport = () => {
+    setResumeImportDraft(null);
+    setResumeImportName("");
   };
 
   const quitLoki = async () => {
@@ -1080,6 +1133,246 @@ export default function App() {
     } catch (e) {
       showToast(`Could not quit Loki: ${String(e)}`, true);
     }
+  };
+
+  /* ----- Pinned Questions editor ----- */
+
+  const resetPinTransient = () => {
+    setPinOverwriteConfirm(false);
+    setPinGenError("");
+    setPinError("");
+    setPinGenSource("");
+  };
+
+  const openNewPin = (question = "") => {
+    if (pinnedQuestions.length >= MAX_PINNED_QUESTIONS) {
+      showToast(`You can pin up to ${MAX_PINNED_QUESTIONS} questions. Delete one before adding another.`, true);
+      return;
+    }
+    pinGenSeqRef.current += 1;
+    setPinGenerating(false);
+    resetPinTransient();
+    setPinDeleteConfirm(null);
+    setPinDraft({ id: "", question, answer: "", icon: DEFAULT_PINNED_ICON });
+  };
+
+  const openEditPin = (pin: PinnedQuestion) => {
+    pinGenSeqRef.current += 1;
+    setPinGenerating(false);
+    resetPinTransient();
+    setPinDeleteConfirm(null);
+    setPinDraft({ ...pin });
+  };
+
+  const closePinEditor = () => {
+    pinGenSeqRef.current += 1;
+    setPinGenerating(false);
+    resetPinTransient();
+    setPinDraft(null);
+  };
+
+  const updatePinQuestion = (question: string) => {
+    setPinDraft((d) => (d ? { ...d, question } : d));
+    setPinOverwriteConfirm(false);
+    setPinGenError("");
+    setPinError("");
+  };
+
+  const updatePinAnswer = (answer: string) => {
+    setPinDraft((d) => (d ? { ...d, answer } : d));
+    setPinGenError("");
+    setPinError("");
+    setPinGenSource("");
+  };
+
+  const updatePinIcon = (icon: string) => {
+    setPinDraft((d) => (d ? { ...d, icon } : d));
+  };
+
+  const runPinGenerate = async () => {
+    const draft = pinDraftRef.current;
+    const q = draft?.question.trim() ?? "";
+    if (!draft || !q) return;
+    const seq = ++pinGenSeqRef.current;
+    const targetId = draft.id;
+    setPinOverwriteConfirm(false);
+    setPinGenError("");
+    setPinGenSource("");
+    setPinGenerating(true);
+    try {
+      const res = await api.generatePinnedAnswer(q);
+      if (seq !== pinGenSeqRef.current) return;
+      const cur = pinDraftRef.current;
+      // Discard stale output when the editor closed, switched entries, or the
+      // question was edited while the request was in flight.
+      if (!cur || cur.id !== targetId || cur.question.trim() !== q) return;
+      setPinDraft((d) => (d && d.id === targetId && d.question.trim() === q ? { ...d, answer: res.answer } : d));
+      setPinGenSource(res.source || "AI");
+    } catch (e) {
+      if (seq !== pinGenSeqRef.current) return;
+      const cur = pinDraftRef.current;
+      if (!cur || cur.id !== targetId || cur.question.trim() !== q) return;
+      setPinGenError(String(e));
+    } finally {
+      if (seq === pinGenSeqRef.current) setPinGenerating(false);
+    }
+  };
+
+  const requestPinGenerate = () => {
+    const draft = pinDraftRef.current;
+    if (!draft || !draft.question.trim() || pinGenerating) return;
+    if (draft.answer.trim()) {
+      // Never silently replace text the user already wrote or drafted.
+      setPinOverwriteConfirm(true);
+      return;
+    }
+    void runPinGenerate();
+  };
+
+  const savePinDraft = async () => {
+    const draft = pinDraftRef.current;
+    if (!draft || pinSaving) return;
+    const question = draft.question.trim();
+    const answer = draft.answer.trim();
+    if (!question) { setPinError("Add a question before saving."); return; }
+    if (!answer) { setPinError("Add an answer before saving."); return; }
+    setPinSaving(true);
+    setPinError("");
+    try {
+      const next = await api.savePinnedQuestion({ ...draft, question, answer });
+      setPinnedQuestions(next);
+      pinGenSeqRef.current += 1;
+      setPinGenerating(false);
+      resetPinTransient();
+      setPinDraft(null);
+      showToast(draft.id ? "Pinned question updated." : "Pinned question added to the overlay.");
+    } catch (e) {
+      setPinError(String(e));
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const deletePin = async (id: string) => {
+    try {
+      const next = await api.deletePinnedQuestion(id);
+      setPinnedQuestions(next);
+      setPinDeleteConfirm(null);
+      if (pinDraftRef.current?.id === id) {
+        pinGenSeqRef.current += 1;
+        setPinGenerating(false);
+        resetPinTransient();
+        setPinDraft(null);
+      }
+      showToast("Pinned question removed.");
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const movePin = async (id: string, dir: -1 | 1) => {
+    if (pinReordering) return;
+    const idx = pinnedQuestions.findIndex((p) => p.id === id);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= pinnedQuestions.length) return;
+    const ids = pinnedQuestions.map((p) => p.id);
+    [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+    setPinReordering(true);
+    try {
+      const next = await api.reorderPinnedQuestions(ids);
+      setPinnedQuestions(next);
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      setPinReordering(false);
+    }
+  };
+
+  const renderPinEditor = (draft: PinnedQuestion) => {
+    const draftKey = draft.id || "new";
+    const canGenerate = draft.question.trim().length > 0 && !pinGenerating;
+    return (
+      <div className="pin-editor" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="pin-editor-row">
+          <div className="field pin-editor-field">
+            <label htmlFor={`pin-q-${draftKey}`}>Question</label>
+            <input id={`pin-q-${draftKey}`} type="text" value={draft.question}
+              maxLength={MAX_PINNED_QUESTION_CHARS}
+              placeholder="e.g. Tell me about a challenging project you worked on."
+              onChange={(e) => updatePinQuestion(e.target.value)} />
+          </div>
+        </div>
+
+        <div className="field pin-icon-field">
+          <label id={`pin-icon-label-${draftKey}`}>Icon</label>
+          <div className="pin-icon-picker" role="radiogroup" aria-labelledby={`pin-icon-label-${draftKey}`}>
+            {PINNED_ICONS.map((opt) => {
+              const selected = draft.icon === opt.id;
+              return (
+                <button key={opt.id} type="button" role="radio" aria-checked={selected}
+                  className={`pin-icon-opt ${selected ? "active" : ""}`}
+                  aria-label={opt.label} title={opt.label}
+                  onClick={() => updatePinIcon(opt.id)}>
+                  <opt.Icon size={15} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="field pin-editor-field">
+          <div className="pin-answer-label-row">
+            <label htmlFor={`pin-a-${draftKey}`}>Answer (Markdown supported)</label>
+            <button type="button" className="btn sm soft pin-ai-btn" disabled={!canGenerate}
+              title={!draft.question.trim()
+                ? "Write a question first"
+                : pinGenerating
+                  ? "Drafting an answer…"
+                  : "Draft an answer from your saved profile, resume, active mode and session context"}
+              onClick={requestPinGenerate}>
+              {pinGenerating
+                ? <LoaderCircle size={13} className="spin" aria-hidden="true" />
+                : <Sparkles size={13} aria-hidden="true" />}
+              {pinGenerating ? "Drafting…" : "AI draft"}
+            </button>
+          </div>
+          <textarea id={`pin-a-${draftKey}`} rows={8} value={draft.answer}
+            maxLength={MAX_PINNED_ANSWER_CHARS}
+            placeholder="Write the polished answer you want to read in the interview — or let AI draft one from your profile."
+            onChange={(e) => updatePinAnswer(e.target.value)} />
+          {pinOverwriteConfirm && (
+            <div className="pin-overwrite" role="alertdialog" aria-label="Replace answer draft">
+              <span>Replace your current answer draft with a fresh AI draft?</span>
+              <div className="pin-overwrite-actions">
+                <button type="button" className="btn sm primary" onClick={() => void runPinGenerate()}>
+                  Replace draft
+                </button>
+                <button type="button" className="btn sm ghost" onClick={() => setPinOverwriteConfirm(false)}>
+                  Keep mine
+                </button>
+              </div>
+            </div>
+          )}
+          {pinGenSource && !pinGenerating && (
+            <span className="hint">AI draft from {pinGenSource} — review it, then Save to pin.</span>
+          )}
+          {pinGenError && <div className="pin-inline-err" role="alert">{pinGenError}</div>}
+          {pinError && <div className="pin-inline-err" role="alert">{pinError}</div>}
+        </div>
+
+        <div className="pin-editor-actions">
+          <span className="hint pin-editor-hint">
+            {draft.question.trim().length}/{MAX_PINNED_QUESTION_CHARS} question chars
+          </span>
+          <button type="button" className="btn ghost" onClick={closePinEditor}>Cancel</button>
+          <button type="button" className="btn primary" disabled={pinSaving || !draft.question.trim() || !draft.answer.trim()}
+            onClick={() => void savePinDraft()}>
+            {pinSaving ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+            {draft.id ? "Save changes" : "Pin question"}
+          </button>
+        </div>
+      </div>
+    );
   };
 
   const completeness = profileCompleteness(profile);
@@ -1819,6 +2112,128 @@ export default function App() {
                 <span className="badge ok"><ShieldCheck size={13} /> Stored on this PC</span>
               </div>
             </div>
+            <article className="card pinned-card">
+              <div className="card-head pinned-card-head">
+                <div className="card-title-group">
+                  <span className="icon-tile sm"><PinnedIcon name="sparkles" size={17} /></span>
+                  <div>
+                    <h3>Pinned Questions</h3>
+                    <p className="sub">Save up to {MAX_PINNED_QUESTIONS} questions with polished answers. Each one appears as an icon in the overlay’s mode row — click it to open an attached side wing without disturbing your current answer.</p>
+                  </div>
+                </div>
+                <span className={`badge ${pinnedQuestions.length >= MAX_PINNED_QUESTIONS ? "gold" : ""}`}>
+                  {pinnedQuestions.length} / {MAX_PINNED_QUESTIONS} pinned
+                </span>
+              </div>
+
+              {pinnedQuestions.length === 0 && !pinDraft && (
+                <div className="pinned-empty">
+                  <div className="pinned-empty-copy">
+                    <strong>No pinned questions yet</strong>
+                    <p className="sub">Start from a common interviewer question or write your own — then edit the answer or let AI draft it from your profile.</p>
+                  </div>
+                  <div className="pin-suggestions" role="group" aria-label="Suggested questions">
+                    {PINNED_SUGGESTIONS.map((q) => (
+                      <button key={q} type="button" className="pin-suggestion" onClick={() => openNewPin(q)}>
+                        <Plus size={12} aria-hidden="true" /> {q}
+                      </button>
+                    ))}
+                  </div>
+                  <button type="button" className="btn soft" onClick={() => openNewPin()}>
+                    <Plus size={14} /> Add your own question
+                  </button>
+                </div>
+              )}
+
+              {(pinnedQuestions.length > 0 || pinDraft) && (
+                <>
+                  {pinnedQuestions.length > 0 && (
+                    <ul className="pinned-list">
+                      {pinnedQuestions.map((pin, index) => {
+                        const editing = pinDraft?.id === pin.id;
+                        return (
+                          <li key={pin.id} className={`pinned-item ${editing ? "editing" : ""}`}>
+                            {editing && pinDraft ? renderPinEditor(pinDraft) : (
+                              <div className="pinned-row">
+                                <span className="pinned-row-icon" aria-hidden="true">
+                                  <PinnedIcon name={pin.icon} size={16} />
+                                </span>
+                                <div className="pinned-row-copy">
+                                  <strong className="pinned-row-q">{pin.question}</strong>
+                                  <p className="pinned-row-a">{pin.answer}</p>
+                                </div>
+                                <div className="pinned-row-actions">
+                                  <button type="button" className="btn sm ghost icon-only"
+                                    aria-label={`Move "${pin.question}" up`} title="Move up"
+                                    disabled={index === 0 || pinReordering || !!pinDraft}
+                                    onClick={() => void movePin(pin.id, -1)}>
+                                    <ChevronUp size={15} />
+                                  </button>
+                                  <button type="button" className="btn sm ghost icon-only"
+                                    aria-label={`Move "${pin.question}" down`} title="Move down"
+                                    disabled={index === pinnedQuestions.length - 1 || pinReordering || !!pinDraft}
+                                    onClick={() => void movePin(pin.id, 1)}>
+                                    <ChevronDown size={15} />
+                                  </button>
+                                  <button type="button" className="btn sm ghost"
+                                    aria-label={`Edit "${pin.question}"`} title="Edit"
+                                    disabled={!!pinDraft} onClick={() => openEditPin(pin)}>
+                                    <Pencil size={14} /> Edit
+                                  </button>
+                                  {pinDeleteConfirm === pin.id ? (
+                                    <span className="pin-delete-confirm" role="group" aria-label="Confirm delete">
+                                      <button type="button" className="btn sm danger"
+                                        onClick={() => void deletePin(pin.id)}>Delete</button>
+                                      <button type="button" className="btn sm ghost"
+                                        onClick={() => setPinDeleteConfirm(null)}>Cancel</button>
+                                    </span>
+                                  ) : (
+                                    <button type="button" className="btn sm ghost icon-only"
+                                      aria-label={`Delete "${pin.question}"`} title="Delete"
+                                      onClick={() => setPinDeleteConfirm(pin.id)}>
+                                      <Trash2 size={15} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {pinDraft && pinDraft.id === "" && (
+                    <div className="pinned-new">
+                      {pinDraft.question.trim() === "" && (
+                        <div className="pin-suggestions" role="group" aria-label="Suggested questions">
+                          {PINNED_SUGGESTIONS.slice(0, 6).map((q) => (
+                            <button key={q} type="button" className="pin-suggestion"
+                              onClick={() => updatePinQuestion(q)}>
+                              {q}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {renderPinEditor(pinDraft)}
+                    </div>
+                  )}
+
+                  {!pinDraft && pinnedQuestions.length > 0 && (
+                    <div className="pinned-card-foot">
+                      {pinnedQuestions.length < MAX_PINNED_QUESTIONS ? (
+                        <button type="button" className="btn soft" onClick={() => openNewPin()}>
+                          <Plus size={14} /> Add question
+                        </button>
+                      ) : (
+                        <span className="hint">You’ve pinned {MAX_PINNED_QUESTIONS} of {MAX_PINNED_QUESTIONS} questions — delete one to add another.</span>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </article>
+
             <div className="card profile-card">
               <div className="completeness-panel">
                 <div className="completeness-head">
@@ -1892,6 +2307,7 @@ export default function App() {
                 <button type="button" className={`btn ${dirtyProfile ? "primary" : ""}`} onClick={() => void saveProfile()}>Save profile</button>
               </div>
             </div>
+
           </section>
         )}
 
@@ -2640,6 +3056,75 @@ export default function App() {
         )}
       </main>
       </div>
+
+      {resumeImportDraft && (() => {
+        const rows = resumeImportPreview(resumeImportDraft);
+        return (
+          <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Import resume details">
+            <div className="modal-card resume-import-modal">
+              <div className="modal-head">
+                <div className="card-title-group">
+                  <span className="icon-tile sm gold"><Sparkles size={16} /></span>
+                  <div>
+                    <div className="eyebrow">Resume parsed</div>
+                    <h3>Import details into your profile?</h3>
+                    <p className="sub">
+                      Loki extracted structured details from <strong>{resumeImportName || "your resume"}</strong>.
+                      Choose how to merge them into your profile fields. Your full resume text is already saved.
+                    </p>
+                  </div>
+                </div>
+                <button type="button" className="btn ghost icon-only sm" aria-label="Dismiss" onClick={dismissResumeImport}>
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="resume-import-mode" role="radiogroup" aria-label="Import mode">
+                <label className={`resume-import-mode-opt ${resumeImportMode === "fill-empty" ? "active" : ""}`}>
+                  <input type="radio" name="resume-import-mode" value="fill-empty"
+                    checked={resumeImportMode === "fill-empty"}
+                    onChange={() => setResumeImportMode("fill-empty")} />
+                  <span className="resume-import-mode-copy">
+                    <strong>Fill empty fields</strong>
+                    <span>Keep what you already wrote and only fill missing profile fields.</span>
+                  </span>
+                </label>
+                <label className={`resume-import-mode-opt ${resumeImportMode === "replace" ? "active" : ""}`}>
+                  <input type="radio" name="resume-import-mode" value="replace"
+                    checked={resumeImportMode === "replace"}
+                    onChange={() => setResumeImportMode("replace")} />
+                  <span className="resume-import-mode-copy">
+                    <strong>Replace with resume data</strong>
+                    <span>Overwrite profile fields with the parsed resume values (you can still edit before saving).</span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="resume-import-preview">
+                <div className="resume-import-preview-head">
+                  <span className="stat-label">Detected fields</span>
+                  <span className="badge">{rows.length} field{rows.length === 1 ? "" : "s"}</span>
+                </div>
+                <div className="resume-import-rows">
+                  {rows.map((row) => (
+                    <div className="resume-import-row" key={row.key}>
+                      <span className="resume-import-key">{row.label}</span>
+                      <p className="resume-import-val">{row.value.length > 280 ? row.value.slice(0, 279) + "…" : row.value}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="modal-actions">
+                <button type="button" className="btn ghost" onClick={dismissResumeImport}>Not now</button>
+                <button type="button" className="btn primary" onClick={applyResumeImport}>
+                  <Check size={14} /> Import into profile
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {toast && <div className={`toast ${toast.err ? "err" : ""}`} role="status">{toast.msg}</div>}
     </div>

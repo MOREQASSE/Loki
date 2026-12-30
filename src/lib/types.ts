@@ -107,6 +107,69 @@ export interface AnswerResult {
   question: string;
 }
 
+export interface PinnedQuestion {
+  id: string;
+  question: string;
+  answer: string;
+  icon: string;
+}
+
+export interface PinnedAnswerDraft {
+  answer: string;
+  source: string;
+}
+
+/** Event payload for `pinned-questions-changed`. */
+export interface PinnedQuestionsMsg {
+  questions: PinnedQuestion[];
+}
+
+export const MAX_PINNED_QUESTIONS = 5;
+export const MAX_PINNED_QUESTION_CHARS = 240;
+export const MAX_PINNED_ANSWER_CHARS = 12000;
+export const DEFAULT_PINNED_ICON = "sparkles";
+
+/** Common interview questions offered as one-click starting points. */
+export const PINNED_SUGGESTIONS: string[] = [
+  "Tell me about yourself.",
+  "Why are you interested in this role?",
+  "What is your greatest strength?",
+  "Tell me about a challenging project you worked on.",
+  "Where do you see yourself in five years?",
+  "Why should we hire you?",
+  "Describe a time you handled a conflict on a team.",
+  "Walk me through a technical problem you solved recently.",
+];
+
+/** Unified overlay geometry snapshot for the attached pinned wing and transcript. */
+export interface OverlayLayout {
+  wing_open: boolean;
+  right_open: boolean;
+  placement: "outer" | "inward";
+  wing_width: number;
+  right_width: number;
+  card_width: number;
+  card_height: number;
+  collapsed: boolean;
+  preset: string;
+  origin_x: number;
+  origin_y: number;
+}
+
+export const defaultOverlayLayout: OverlayLayout = {
+  wing_open: false,
+  right_open: false,
+  placement: "outer",
+  wing_width: 0,
+  right_width: 0,
+  card_width: 540,
+  card_height: 330,
+  collapsed: false,
+  preset: "m",
+  origin_x: 0,
+  origin_y: 0,
+};
+
 export interface SttStatus {
   engine: string; // "local" | "groq"
   model: string;

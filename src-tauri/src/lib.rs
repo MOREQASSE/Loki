@@ -1,4 +1,6 @@
 mod context;
+mod geometry;
+mod pinned;
 mod vad;
 #[cfg(test)]
 mod stt_bench;
@@ -912,10 +914,25 @@ struct Data {
     /// across Pause -> Listen again, cleared when the app restarts).
     transcript: Vec<TranscriptEntry>,
     transcript_seq: u64,
+    /// Persisted user-authored pinned Q&A entries (up to five).
+    pinned_questions: Vec<pinned::PinnedQuestion>,
     /// Runtime-only: true while a just-shown overlay temporarily ignores
     /// the persisted click-through setting so the mouse works until the
     /// next answer arrives. Never persisted.
     overlay_mouse_override: bool,
+    /// Runtime-only click-through lease held while the Pinned Questions wing
+    /// is interactive. Composes with `overlay_mouse_override` instead of
+    /// overwriting it, so releasing the lease never clears a show-time override.
+    overlay_mouse_lease: bool,
+    /// Runtime-only overlay layout state. The persisted card anchor is
+    /// `settings.overlay_x/overlay_y`; the temporary expanded window x is
+    /// derived and never persisted.
+    overlay_wing_open: bool,
+    overlay_right_open: bool,
+    overlay_collapsed: bool,
+    overlay_anchor: Option<(i32, i32)>,
+    overlay_applied_wing_offset: i32,
+    overlay_last_programmatic_origin: Option<(i32, i32)>,
     /// Runtime-only mirror of capture state, re-emitted to the overlay
     /// whenever it is shown so its status dot is never stale.
     is_listening: bool,
@@ -940,7 +957,15 @@ impl Default for Data {
             shortcuts: Shortcuts::default(),
             transcript: Vec::new(),
             transcript_seq: 0,
+            pinned_questions: Vec::new(),
             overlay_mouse_override: false,
+            overlay_mouse_lease: false,
+            overlay_wing_open: false,
+            overlay_right_open: false,
+            overlay_collapsed: false,
+            overlay_anchor: None,
+            overlay_applied_wing_offset: 0,
+            overlay_last_programmatic_origin: None,
             is_listening: false,
             is_paused: false,
             session_turns: Vec::new(),
@@ -1093,7 +1118,23 @@ fn persist(app: &AppHandle, data: &Data) {
         let _ = write_json(&dir.join("history.json"), &data.history);
         let _ = write_json(&dir.join("modes.json"), &data.modes);
         let _ = write_json(&dir.join("shortcuts.json"), &data.shortcuts);
+        let _ = write_json(&dir.join("pinned_questions.json"), &data.pinned_questions);
     }
+}
+
+/// Pinned storage is small and user-authored; refuse to parse absurdly large
+/// files instead of letting corrupt/oversized storage stall startup.
+fn read_pinned_questions(path: &PathBuf) -> Vec<pinned::PinnedQuestion> {
+    const MAX_PINNED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let small_enough = fs::metadata(path)
+        .map(|m| m.len() <= MAX_PINNED_FILE_BYTES)
+        .unwrap_or(false);
+    if !small_enough {
+        return Vec::new();
+    }
+    read_json::<Vec<pinned::PinnedQuestion>>(path)
+        .map(pinned::sanitize_pinned_questions)
+        .unwrap_or_default()
 }
 
 fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
@@ -1129,6 +1170,10 @@ fn load_data(dir: &PathBuf) -> Data {
     if !is_valid_model_for_language(&settings.local_model_fr, "fr") {
         settings.local_model_fr = default_local_model_fr();
     }
+    let overlay_anchor = match (settings.overlay_x, settings.overlay_y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
     Data {
         profile: read_json(&dir.join("profile.json")).unwrap_or_default(),
         settings,
@@ -1137,7 +1182,15 @@ fn load_data(dir: &PathBuf) -> Data {
         shortcuts: loaded_shortcuts(read_json(&dir.join("shortcuts.json"))),
         transcript: Vec::new(),
         transcript_seq: 0,
+        pinned_questions: read_pinned_questions(&dir.join("pinned_questions.json")),
         overlay_mouse_override: false,
+        overlay_mouse_lease: false,
+        overlay_wing_open: false,
+        overlay_right_open: false,
+        overlay_collapsed: false,
+        overlay_anchor,
+        overlay_applied_wing_offset: 0,
+        overlay_last_programmatic_origin: None,
         is_listening: false,
         is_paused: false,
         session_turns: Vec::new(),
@@ -1952,6 +2005,70 @@ fn answer_question(data: &Data, question: &str, before_seq: Option<u64>) -> (Str
     } else {
         (draft, "Local draft (add an API key in Settings)".into())
     }
+}
+
+/// Draft a reusable pinned answer with a dedicated prompt. Uses saved profile,
+/// resume, selected mode and (when enabled) current-session context. Unlike
+/// live answers, failures surface as errors instead of silently inserting an
+/// offline template draft.
+fn generate_pinned_answer_blocking(
+    data: &Data,
+    question: &str,
+) -> Result<pinned::PinnedAnswerDraft, String> {
+    let s = &data.settings;
+    let bundle = context::build_context(&data.session_turns, None, &context_options(s));
+    let system = pinned::build_pinned_system_prompt(
+        &data.profile,
+        &s.overlay_mode,
+        &data.modes,
+        &bundle.text,
+    );
+    let user_message = pinned::build_pinned_user_message(&bundle.text, question);
+    let selected = if LLM_PROVIDERS.contains(&s.llm_provider.as_str()) {
+        s.llm_provider.as_str()
+    } else {
+        "groq"
+    };
+    let mut tried_any = false;
+    let mut errors: Vec<String> = Vec::new();
+    for provider in provider_order(selected, &s.fallback_provider) {
+        if provider == "local" {
+            continue;
+        }
+        let key = provider_key(s, provider).trim();
+        if key.is_empty() {
+            continue;
+        }
+        tried_any = true;
+        let model = if provider == selected {
+            effective_llm_model(s)
+        } else {
+            catalog_model_or_default(&s.fallback_model, provider)
+        };
+        match call_provider(provider, key, &model, &system, &user_message) {
+            Ok(answer) => {
+                return Ok(pinned::PinnedAnswerDraft {
+                    answer,
+                    source: format!("{} · {}", provider_display(provider), model),
+                });
+            }
+            Err(e) => errors.push(format!("{}: {e}", provider_display(provider))),
+        }
+    }
+    if !tried_any {
+        return Err(if selected == "local" {
+            "AI drafting needs a hosted provider. Add a Groq, Gemini, or OpenRouter API key in Settings to generate an answer.".into()
+        } else {
+            format!(
+                "No API key is saved for {}. Add a provider key in Settings to generate an answer.",
+                provider_display(selected)
+            )
+        });
+    }
+    Err(format!(
+        "Could not generate an answer: {}",
+        errors.join(" | ")
+    ))
 }
 
 fn transcribe_blocking(
@@ -4747,12 +4864,13 @@ fn save_profile(app: AppHandle, state: State<'_, Shared>, profile: Profile) -> R
 
 #[tauri::command]
 fn save_settings(app: AppHandle, state: State<'_, Shared>, settings: SettingsPublic) -> Result<(), String> {
-    let before = {
+    let (before, geometry_changed) = {
         let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
         let incoming_mode_exists = data
             .modes
             .iter()
             .any(|m| m.id == settings.overlay_mode);
+        let old_overlay_size = data.settings.overlay_size.clone();
         let s = &mut data.settings;
         // Snapshot the STT-relevant values BEFORE mutating so the comparison
         // below actually detects model/engine/language/thread changes and prewarms.
@@ -4843,10 +4961,17 @@ fn save_settings(app: AppHandle, state: State<'_, Shared>, settings: SettingsPub
         s.whisper_threads = settings.whisper_threads.clamp(1, 16);
         // overlay_x / overlay_y are owned by save_overlay_position; ignoring
         // the dashboard's possibly-stale snapshot avoids overwriting a drag.
+        let geometry_changed = data.settings.overlay_size != old_overlay_size;
         persist(&app, &data);
-        before_snap
+        (before_snap, geometry_changed)
     };
     apply_overlay_flags(&app, &state);
+    if geometry_changed {
+        // Preset changes (including Full ↔ normal and collapsed state) go
+        // through the unified layout controller so an open wing is preserved
+        // in the new placement instead of leaving a stale native window size.
+        let _ = apply_overlay_layout(&app, &state.0);
+    }
     // Keep capture visibility in sync when the whole settings form is saved.
     if let Err(e) = apply_capture_privacy(&app, &state) {
         eprintln!("[loki] capture privacy: {e}");
@@ -5038,6 +5163,108 @@ async fn generate_answer(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Pinned Questions commands
+// ---------------------------------------------------------------------------
+
+fn emit_pinned_questions_changed(app: &AppHandle, questions: &[pinned::PinnedQuestion]) {
+    let _ = app.emit(
+        "pinned-questions-changed",
+        serde_json::json!({ "questions": questions }),
+    );
+}
+
+#[tauri::command]
+fn get_pinned_questions(state: State<'_, Shared>) -> Vec<pinned::PinnedQuestion> {
+    state
+        .0
+        .data
+        .lock()
+        .map(|d| d.pinned_questions.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_pinned_question(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    question: pinned::PinnedQuestion,
+) -> Result<Vec<pinned::PinnedQuestion>, String> {
+    let next = {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let next = pinned::upsert_pinned(&data.pinned_questions, question, seed)?;
+        data.pinned_questions = next.clone();
+        persist(&app, &data);
+        next
+    };
+    emit_pinned_questions_changed(&app, &next);
+    Ok(next)
+}
+
+#[tauri::command]
+fn delete_pinned_question(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    id: String,
+) -> Result<Vec<pinned::PinnedQuestion>, String> {
+    let next = {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        let next = pinned::delete_pinned(&data.pinned_questions, &id);
+        data.pinned_questions = next.clone();
+        persist(&app, &data);
+        next
+    };
+    emit_pinned_questions_changed(&app, &next);
+    Ok(next)
+}
+
+#[tauri::command]
+fn reorder_pinned_questions(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    ids: Vec<String>,
+) -> Result<Vec<pinned::PinnedQuestion>, String> {
+    let next = {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        let next = pinned::reorder_pinned(&data.pinned_questions, &ids)?;
+        data.pinned_questions = next.clone();
+        persist(&app, &data);
+        next
+    };
+    emit_pinned_questions_changed(&app, &next);
+    Ok(next)
+}
+
+#[tauri::command]
+async fn generate_pinned_answer(
+    state: State<'_, Shared>,
+    question: String,
+) -> Result<pinned::PinnedAnswerDraft, String> {
+    let q = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    if q.is_empty() {
+        return Err("Write a question first.".into());
+    }
+    if q.chars().count() > pinned::MAX_PINNED_QUESTION_CHARS {
+        return Err(format!(
+            "Keep the question under {} characters.",
+            pinned::MAX_PINNED_QUESTION_CHARS
+        ));
+    }
+    let snapshot = {
+        let data = state.0.data.lock().map_err(|e| e.to_string())?;
+        data.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        generate_pinned_answer_blocking(&snapshot, &q)
+    })
+    .await
+    .map_err(|e| format!("Pinned answer task failed: {e}"))?
+}
+
 #[tauri::command]
 fn get_history(state: State<'_, Shared>) -> Vec<QaEntry> {
     state
@@ -5196,7 +5423,235 @@ fn overlay_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 fn effective_click_through(data: &Data) -> bool {
-    data.settings.click_through && !data.overlay_mouse_override
+    data.settings.click_through && !data.overlay_mouse_override && !data.overlay_mouse_lease
+}
+
+/// Layout snapshot sent to the overlay webview. Widths are logical CSS pixels.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OverlayLayout {
+    pub wing_open: bool,
+    pub right_open: bool,
+    /// "outer" (window = wing + card, card right edge fixed) or "inward"
+    /// (no native resize; wing is an inward drawer over the left of the card).
+    pub placement: String,
+    pub wing_width: f64,
+    pub right_width: f64,
+    pub card_width: f64,
+    pub card_height: f64,
+    pub collapsed: bool,
+    pub preset: String,
+    /// Native window origin (physical px) after this layout was applied. The
+    /// overlay uses it to suppress `onMoved` saves for programmatic moves.
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl Default for OverlayLayout {
+    fn default() -> Self {
+        Self {
+            wing_open: false,
+            right_open: false,
+            placement: "outer".into(),
+            wing_width: 0.0,
+            right_width: 0.0,
+            card_width: 540.0,
+            card_height: 330.0,
+            collapsed: false,
+            preset: "m".into(),
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+}
+
+struct WindowMetrics {
+    monitors: Vec<geometry::MonitorInfo>,
+    primary: Option<geometry::WorkArea>,
+    fallback_scale: f64,
+    os_maximized: bool,
+}
+
+fn overlay_metrics(win: &WebviewWindow) -> WindowMetrics {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let fallback_scale = if scale > 0.1 { scale } else { 1.0 };
+    let monitors: Vec<geometry::MonitorInfo> = win
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let wa = m.work_area();
+            let ms = m.scale_factor();
+            geometry::MonitorInfo {
+                work: (wa.position.x, wa.position.y, wa.size.width, wa.size.height),
+                scale: if ms > 0.1 { ms } else { fallback_scale },
+            }
+        })
+        .collect();
+    let primary = win.primary_monitor().ok().flatten().map(|m| {
+        let wa = m.work_area();
+        (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
+    });
+    WindowMetrics {
+        monitors,
+        primary,
+        fallback_scale,
+        os_maximized: win.is_maximized().unwrap_or(false),
+    }
+}
+
+fn layout_request_for(
+    data: &Data,
+    metrics: &WindowMetrics,
+    current_pos: (i32, i32),
+) -> geometry::LayoutRequest {
+    let anchor = data
+        .overlay_anchor
+        .or_else(|| match (data.settings.overlay_x, data.settings.overlay_y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        })
+        .unwrap_or(current_pos);
+    geometry::LayoutRequest {
+        preset: data.settings.overlay_size.clone(),
+        collapsed: data.overlay_collapsed,
+        wing_open: data.overlay_wing_open,
+        right_open: data.overlay_right_open,
+        os_maximized: metrics.os_maximized,
+        anchor,
+        monitors: metrics.monitors.clone(),
+        primary: metrics.primary,
+        fallback_scale: metrics.fallback_scale,
+    }
+}
+
+fn preview_geometry(
+    data: &Data,
+    metrics: &WindowMetrics,
+    current_pos: (i32, i32),
+) -> geometry::ComputedGeometry {
+    geometry::compute_layout(&layout_request_for(data, metrics, current_pos))
+}
+
+fn layout_snapshot(data: &Data, geom: &geometry::ComputedGeometry) -> OverlayLayout {
+    OverlayLayout {
+        wing_open: data.overlay_wing_open && !data.overlay_collapsed,
+        right_open: data.overlay_right_open && !data.overlay_collapsed,
+        placement: geom.placement.as_str().to_string(),
+        wing_width: geom.wing_w,
+        right_width: geom.right_w,
+        card_width: geom.card_w,
+        card_height: geom.card_h,
+        collapsed: data.overlay_collapsed,
+        preset: data.settings.overlay_size.clone(),
+        origin_x: geom.window_rect.0,
+        origin_y: geom.window_rect.1,
+    }
+}
+
+fn animate_window_rect(win: &tauri::WebviewWindow, from: (i32, i32, u32, u32), to: (i32, i32, u32, u32)) {
+    if from == to {
+        return;
+    }
+    // Animate only the wing expand/shrink case: same top/height and same right edge.
+    // Everything else (collapse, preset change, monitor clamp) snaps atomically.
+    let same_h = from.3 == to.3;
+    let same_y = from.1 == to.1;
+    let from_right = from.0 as i64 + from.2 as i64;
+    let to_right = to.0 as i64 + to.2 as i64;
+    let same_right_edge = (from_right - to_right).abs() <= 2;
+    let width_changed = from.2 != to.2 || from.0 != to.0;
+    if !(same_h && same_y && same_right_edge && width_changed) {
+        let _ = win.set_size(tauri::PhysicalSize::new(to.2.max(1), to.3.max(1)));
+        let _ = win.set_position(tauri::PhysicalPosition::new(to.0, to.1));
+        return;
+    }
+
+    let duration = std::time::Duration::from_millis(180);
+    let start = std::time::Instant::now();
+    let frame = std::time::Duration::from_millis(16);
+    loop {
+        let elapsed = start.elapsed();
+        let t = if duration.is_zero() {
+            1.0
+        } else {
+            (elapsed.as_secs_f64() / duration.as_secs_f64()).min(1.0)
+        };
+        // Ease-out cubic: fast start, smooth settle (Apple-like).
+        let e = 1.0 - (1.0 - t).powi(3);
+        let x = from.0 as f64 + (to.0 as f64 - from.0 as f64) * e;
+        let w = from.2 as f64 + (to.2 as f64 - from.2 as f64) * e;
+        let xi = x.round() as i32;
+        let wi = (w.round() as i32).max(1) as u32;
+        let _ = win.set_size(tauri::PhysicalSize::new(wi, to.3.max(1)));
+        let _ = win.set_position(tauri::PhysicalPosition::new(xi, to.1));
+        if t >= 1.0 {
+            break;
+        }
+        std::thread::sleep(frame);
+    }
+    // Ensure exact final rect.
+    let _ = win.set_size(tauri::PhysicalSize::new(to.2.max(1), to.3.max(1)));
+    let _ = win.set_position(tauri::PhysicalPosition::new(to.0, to.1));
+}
+
+/// Compute the unified layout, apply the native window size/position
+/// (animated for wing expand/shrink), keep the runtime anchor / derived
+/// card anchor in sync, re-apply click-through, and emit `overlay-geometry`.
+/// Programmatic moves are recorded so their `onMoved` events are not saved as
+/// a new anchor.
+fn apply_overlay_layout(app: &AppHandle, inner: &Arc<InnerState>) -> Option<OverlayLayout> {
+    let win = overlay_window(app)?;
+    let metrics = overlay_metrics(&win);
+    let current_pos = win
+        .outer_position()
+        .map(|p| (p.x, p.y))
+        .unwrap_or((40, 40));
+    let (layout, geom) = {
+        let mut data = match inner.data.lock() {
+            Ok(d) => d,
+            Err(_) => return None,
+        };
+        if data.overlay_collapsed {
+            data.overlay_wing_open = false;
+            data.overlay_mouse_lease = false;
+            data.overlay_right_open = false;
+        }
+        let geom = preview_geometry(&data, &metrics, current_pos);
+        let saved_before = (data.settings.overlay_x, data.settings.overlay_y);
+        data.overlay_anchor = Some(geom.anchor);
+        data.overlay_applied_wing_offset = geom.wing_offset;
+        data.overlay_last_programmatic_origin = Some((geom.window_rect.0, geom.window_rect.1));
+        // Persist a corrected saved anchor once (display change / edge clamp).
+        if let (Some(ox), Some(oy)) = saved_before {
+            if ox != geom.anchor.0 || oy != geom.anchor.1 {
+                data.settings.overlay_x = Some(geom.anchor.0);
+                data.settings.overlay_y = Some(geom.anchor.1);
+                persist(app, &data);
+            }
+        }
+        let layout = layout_snapshot(&data, &geom);
+        (layout, geom)
+    };
+    let (x, y, w, h) = geom.window_rect;
+    let current_size = win.outer_size().ok().map(|s| (s.width, s.height));
+    let from = current_size
+        .map(|(cw, ch)| (current_pos.0, current_pos.1, cw, ch))
+        .unwrap_or((x, y, w, h));
+    let visible = win.is_visible().unwrap_or(false);
+    if visible {
+        animate_window_rect(&win, from, (x, y, w, h));
+    } else {
+        let _ = win.set_size(tauri::PhysicalSize::new(w.max(1), h.max(1)));
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+    let ignore = inner
+        .data
+        .lock()
+        .map(|d| effective_click_through(&d))
+        .unwrap_or(false);
+    let _ = win.set_ignore_cursor_events(ignore);
+    let _ = app.emit("overlay-geometry", layout.clone());
+    Some(layout)
 }
 
 /// Physical-pixel rectangle `(x, y, width, height)` used for monitor work
@@ -5218,6 +5673,7 @@ fn intersect_area(a: WorkAreaRect, b: WorkAreaRect) -> i64 {
 /// overlaps most; if it overlaps none (e.g. the position came from a larger
 /// or disconnected display), falls back to the primary monitor. Returns
 /// `None` only when there is no saved position (keep the configured default).
+#[allow(dead_code)]
 fn clamp_overlay_position(
     saved: Option<(i32, i32)>,
     win_w: u32,
@@ -5250,12 +5706,13 @@ fn clamp_overlay_position(
     Some((x, y))
 }
 
-/// Before showing: restore saved position (physical px, clamped into a
-/// visible monitor work area) and temporarily re-enable the mouse even if
-/// click-through is on (until the next answer arrives), so the overlay can
-/// always be dragged/closed right after the toggle shortcut.
+/// Before showing: close any lingering wing/right panel, restore the card
+/// anchor (physical px, clamped into a visible monitor work area) and
+/// temporarily re-enable the mouse even if click-through is on (until the next
+/// answer arrives), so the overlay can always be dragged/closed right after
+/// the toggle shortcut.
 fn prepare_overlay_show(app: &AppHandle, inner: &Arc<InnerState>) {
-    let pos = {
+    {
         let mut data = match inner.data.lock() {
             Ok(d) => d,
             Err(_) => return,
@@ -5263,49 +5720,12 @@ fn prepare_overlay_show(app: &AppHandle, inner: &Arc<InnerState>) {
         if data.settings.click_through {
             data.overlay_mouse_override = true;
         }
-        (data.settings.overlay_x, data.settings.overlay_y)
-    };
-    let saved = match pos {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ => None,
-    };
+        data.overlay_wing_open = false;
+        data.overlay_mouse_lease = false;
+        data.overlay_right_open = false;
+    }
     if let Some(win) = overlay_window(app) {
-        let size = win
-            .outer_size()
-            .unwrap_or(tauri::PhysicalSize { width: 540, height: 330 });
-        let areas: Vec<WorkAreaRect> = win
-            .available_monitors()
-            .unwrap_or_default()
-            .iter()
-            .map(|m| {
-                let wa = m.work_area();
-                (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
-            })
-            .collect();
-        let primary = win.primary_monitor().ok().flatten().map(|m| {
-            let wa = m.work_area();
-            (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
-        });
-        if let Some((x, y)) =
-            clamp_overlay_position(saved, size.width, size.height, &areas, primary)
-        {
-            let _ = win.set_position(tauri::PhysicalPosition { x, y });
-            // Persist a corrected position so a display change only has to be
-            // repaired once.
-            if let Some((old_x, old_y)) = saved {
-                if old_x != x || old_y != y {
-                    if let Ok(mut data) = inner.data.lock() {
-                        if data.settings.overlay_x == Some(old_x)
-                            && data.settings.overlay_y == Some(old_y)
-                        {
-                            data.settings.overlay_x = Some(x);
-                            data.settings.overlay_y = Some(y);
-                            persist(app, &data);
-                        }
-                    }
-                }
-            }
-        }
+        let _ = apply_overlay_layout(app, inner);
         let _ = win.set_ignore_cursor_events(false);
     }
     let st = app.state::<Shared>();
@@ -5338,7 +5758,7 @@ fn reapply_click_through_after_answer(app: &AppHandle, inner: &Arc<InnerState>) 
             return;
         }
         data.overlay_mouse_override = false;
-        data.settings.click_through
+        effective_click_through(&data)
     };
     if let Some(win) = overlay_window(app) {
         let _ = win.set_ignore_cursor_events(click_through);
@@ -5347,19 +5767,26 @@ fn reapply_click_through_after_answer(app: &AppHandle, inner: &Arc<InnerState>) 
     emit_overlay_settings(app, &st);
 }
 
-fn emit_overlay_settings(app: &AppHandle, state: &State<'_, Shared>) {
-    if let Ok(data) = state.0.data.lock() {
-        let payload = serde_json::json!({
-            "opacity": data.settings.overlay_opacity,
-            "preset": data.settings.overlay_preset,
-            "click_through": effective_click_through(&data),
-            "always_on_top": data.settings.always_on_top,
-            "mode": data.settings.overlay_mode,
-            "size": data.settings.overlay_size,
-            "audio_source": data.settings.audio_source,
-        });
-        let _ = app.emit("overlay-settings", payload);
+fn overlay_settings_payload(data: &Data) -> serde_json::Value {
+    serde_json::json!({
+        "opacity": data.settings.overlay_opacity,
+        "preset": data.settings.overlay_preset,
+        "click_through": effective_click_through(data),
+        "always_on_top": data.settings.always_on_top,
+        "mode": data.settings.overlay_mode,
+        "size": data.settings.overlay_size,
+        "audio_source": data.settings.audio_source,
+    })
+}
+
+fn emit_overlay_settings_inner(app: &AppHandle, inner: &Arc<InnerState>) {
+    if let Ok(data) = inner.data.lock() {
+        let _ = app.emit("overlay-settings", overlay_settings_payload(&data));
     }
+}
+
+fn emit_overlay_settings(app: &AppHandle, state: &State<'_, Shared>) {
+    emit_overlay_settings_inner(app, &state.0);
 }
 
 fn apply_overlay_flags(app: &AppHandle, state: &State<'_, Shared>) {
@@ -5523,6 +5950,155 @@ fn set_overlay_flags(
     Ok(())
 }
 
+/// Open/close the Pinned Questions wing. In outer placement the native window
+/// expands left; in Full/maximized placement it only changes the inward drawer.
+/// Acquires/releases the wing's mouse lease while composing with
+/// `overlay_mouse_override`.
+#[tauri::command]
+fn set_overlay_wing(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    open: bool,
+) -> Result<OverlayLayout, String> {
+    let win = overlay_window(&app).ok_or("Overlay window not found")?;
+    let metrics = overlay_metrics(&win);
+    let current_pos = win
+        .outer_position()
+        .map(|p| (p.x, p.y))
+        .unwrap_or((40, 40));
+    {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        if open {
+            if data.overlay_collapsed {
+                data.overlay_wing_open = false;
+                data.overlay_mouse_lease = false;
+            } else {
+                data.overlay_wing_open = true;
+                data.overlay_mouse_lease = true;
+            }
+        } else {
+            data.overlay_wing_open = false;
+            data.overlay_mouse_lease = false;
+        }
+    }
+    let layout = apply_overlay_layout(&app, &state.0).ok_or("Overlay window not found")?;
+    emit_overlay_settings_inner(&app, &state.0);
+    Ok(layout)
+}
+
+/// Notify the layout controller whether the pinned right transcript panel is
+/// open. Hover-peek never calls this and therefore never changes geometry.
+#[tauri::command]
+fn set_overlay_right_panel(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    open: bool,
+) -> Result<OverlayLayout, String> {
+    let win = overlay_window(&app).ok_or("Overlay window not found")?;
+    let metrics = overlay_metrics(&win);
+    let current_pos = win
+        .outer_position()
+        .map(|p| (p.x, p.y))
+        .unwrap_or((40, 40));
+    {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        if open {
+            if data.overlay_collapsed {
+                data.overlay_right_open = false;
+            } else {
+                data.overlay_right_open = true;
+            }
+        } else {
+            data.overlay_right_open = false;
+        }
+    }
+    let layout = apply_overlay_layout(&app, &state.0).ok_or("Overlay window not found")?;
+    emit_overlay_settings_inner(&app, &state.0);
+    Ok(layout)
+}
+
+#[tauri::command]
+fn set_overlay_collapsed(
+    app: AppHandle,
+    state: State<'_, Shared>,
+    collapsed: bool,
+) -> Result<OverlayLayout, String> {
+    {
+        let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
+        data.overlay_collapsed = collapsed;
+        if collapsed {
+            data.overlay_wing_open = false;
+            data.overlay_mouse_lease = false;
+            data.overlay_right_open = false;
+        }
+    }
+    let layout = apply_overlay_layout(&app, &state.0).ok_or("Overlay window not found")?;
+    emit_overlay_settings_inner(&app, &state.0);
+    Ok(layout)
+}
+
+#[tauri::command]
+fn get_overlay_layout(app: AppHandle, state: State<'_, Shared>) -> OverlayLayout {
+    let Some(win) = overlay_window(&app) else {
+        return OverlayLayout::default();
+    };
+    let metrics = overlay_metrics(&win);
+    let current_pos = win
+        .outer_position()
+        .map(|p| (p.x, p.y))
+        .unwrap_or((40, 40));
+    let Ok(data) = state.0.data.lock() else {
+        return OverlayLayout::default();
+    };
+    let geom = preview_geometry(&data, &metrics, current_pos);
+    layout_snapshot(&data, &geom)
+}
+
+/// Recompute and apply the unified layout (used when the overlay webview
+/// boots or needs to re-sync after a display/preset change).
+#[tauri::command]
+fn sync_overlay_layout(app: AppHandle, state: State<'_, Shared>) -> Result<OverlayLayout, String> {
+    apply_overlay_layout(&app, &state.0).ok_or_else(|| "Overlay window not found".into())
+}
+
+fn hide_overlay_with(app: &AppHandle, inner: &Arc<InnerState>) -> Result<(), String> {
+    let win = overlay_window(app).ok_or("Overlay window not found")?;
+    // Capture a drag whose debounced position save has not arrived yet.
+    let pos = win.outer_position().ok().map(|p| (p.x, p.y));
+    {
+        let mut data = inner.data.lock().map_err(|e| e.to_string())?;
+        if let Some((x, y)) = pos {
+            if data.overlay_last_programmatic_origin != Some((x, y)) {
+                let anchor = (x + data.overlay_applied_wing_offset, y);
+                if data.overlay_anchor != Some(anchor) {
+                    data.overlay_anchor = Some(anchor);
+                    data.settings.overlay_x = Some(anchor.0);
+                    data.settings.overlay_y = Some(anchor.1);
+                    data.overlay_last_programmatic_origin = None;
+                    persist(app, &data);
+                }
+            }
+        }
+        data.overlay_wing_open = false;
+        data.overlay_mouse_lease = false;
+        data.overlay_right_open = false;
+    }
+    // Hide first: `prepare_overlay_show` restores the collapsed card geometry
+    // before the next show, so the window never flashes resized.
+    win.hide().map_err(|e| e.to_string())?;
+    emit_overlay_settings_inner(app, inner);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_overlay(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
+    hide_overlay_with(&app, &state.0)
+}
+
+/// Persist the copilot card anchor. The overlay reports its native window
+/// origin (physical pixels) from `onMoved`; while the outer wing is open that
+/// origin is the wing's left edge, so the applied wing offset is added back to
+/// recover the card anchor. Programmatic geometry events are ignored.
 #[tauri::command]
 fn save_overlay_position(
     app: AppHandle,
@@ -5531,8 +6107,21 @@ fn save_overlay_position(
     y: i32,
 ) -> Result<(), String> {
     let mut data = state.0.data.lock().map_err(|e| e.to_string())?;
-    data.settings.overlay_x = Some(x);
-    data.settings.overlay_y = Some(y);
+    if data.overlay_last_programmatic_origin == Some((x, y)) {
+        return Ok(());
+    }
+    let anchor = (x + data.overlay_applied_wing_offset, y);
+    if data.overlay_anchor == Some(anchor)
+        && data.settings.overlay_x == Some(anchor.0)
+        && data.settings.overlay_y == Some(anchor.1)
+    {
+        data.overlay_last_programmatic_origin = None;
+        return Ok(());
+    }
+    data.overlay_anchor = Some(anchor);
+    data.settings.overlay_x = Some(anchor.0);
+    data.settings.overlay_y = Some(anchor.1);
+    data.overlay_last_programmatic_origin = None;
     persist(&app, &data);
     Ok(())
 }
@@ -5541,7 +6130,8 @@ fn toggle_overlay_with(app: &AppHandle) -> Result<bool, String> {
     let win = overlay_window(app).ok_or("Overlay window not found")?;
     let visible = win.is_visible().map_err(|e| e.to_string())?;
     if visible {
-        win.hide().map_err(|e| e.to_string())?;
+        let st = app.state::<Shared>();
+        hide_overlay_with(app, &st.0)?;
         Ok(false)
     } else {
         let st = app.state::<Shared>();
@@ -6605,6 +7195,11 @@ pub fn run() {
             clear_key,
             import_resume,
             generate_answer,
+            get_pinned_questions,
+            save_pinned_question,
+            delete_pinned_question,
+            reorder_pinned_questions,
+            generate_pinned_answer,
             get_history,
             clear_history,
             get_modes,
@@ -6616,6 +7211,12 @@ pub fn run() {
             get_session_context,
             set_overlay_opacity,
             set_overlay_flags,
+            set_overlay_wing,
+            set_overlay_right_panel,
+            set_overlay_collapsed,
+            get_overlay_layout,
+            sync_overlay_layout,
+            hide_overlay,
             set_capture_privacy,
             toggle_overlay,
             show_overlay,
